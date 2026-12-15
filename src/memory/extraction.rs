@@ -189,8 +189,11 @@ pub fn messages(history_tail: &[ChatMessage], language: &str) -> Option<Vec<Chat
     .collect();
   spoken.last()?;
 
+  // Earlier messages are visibly context only; facts come from the one marked
+  // LAST. Without the marking, small models re-store facts from the context.
   let mut transcript = String::new();
-  for m in spoken {
+  let count = spoken.len();
+  for (i, m) in spoken.into_iter().enumerate() {
     let text = m.content.trim();
     let text: String = if text.chars().count() > MAX_CHARS {
       let cut: String = text.chars().take(MAX_CHARS).collect();
@@ -198,8 +201,11 @@ pub fn messages(history_tail: &[ChatMessage], language: &str) -> Option<Vec<Chat
     } else {
       text.to_string()
     };
-    transcript.push_str(m.role.as_str());
-    transcript.push_str(": ");
+    transcript.push_str(if i + 1 == count {
+      "LAST (store facts from this one): "
+    } else {
+      "earlier (context only, already handled): "
+    });
     transcript.push_str(&text);
     transcript.push('\n');
   }
@@ -213,8 +219,8 @@ pub fn messages(history_tail: &[ChatMessage], language: &str) -> Option<Vec<Chat
      \n\
      A memory is a FACT the user states about themselves, about people and things in their \
      life, or about what they did, want or decided. Store nothing else. In particular, do NOT \
-     store: questions the user asks (\"do you know the Canary Islands?\", \"what is the \
-     capital of Peru?\"), requests and commands (\"tell me a joke\", \"translate this\"), \
+     store: questions the user asks (\"do you know X?\", \"what is Y?\"), requests and \
+     commands (\"tell me a joke\", \"translate this\"), \
      greetings, small talk, opinions about the assistant, or anything the user merely asks \
      about or mentions in passing. A message with no fact gets no tool call at all: then do \
      nothing and reply with nothing.\n\
@@ -223,8 +229,8 @@ pub fn messages(history_tail: &[ChatMessage], language: &str) -> Option<Vec<Chat
      about: the user themselves when they talk about themselves (their name if they have said \
      it, otherwise the word \"user\"), never a verb or a piece of the sentence. The object is \
      the value of the fact and carries ALL the detail the user gave: the place, the thing, the \
-     amount, and every qualifier (cheap, next summer, with Ana, for work). Never shorten it to \
-     one generic word: not \"trip\" but \"a cheap trip to the Canary Islands\". A message with \
+     amount, and every qualifier the user gave (price, time, companions, purpose). Never shorten \
+     it to one generic word: keep the place and the qualifiers in the object. A message with \
      several distinct pieces of information yields several facts. Write subject and object in \
      {}. The predicate MUST be exactly one of these, and nothing else: {}. Choose the one that \
      says what the user did or feels: \"wanted\" for wishes and plans (\"I want to visit\", \"I \
@@ -232,12 +238,12 @@ pub fn messages(history_tail: &[ChatMessage], language: &str) -> Option<Vec<Chat
      \"has\" / \"lives in\" / \"works at\" for plain facts about someone; \"knows\" only when \
      the user says they know someone or something.\n\
      \n\
-     Examples. \"I want to plan a trip to the Canary Islands, I would like it to be cheap\" -> \
-     store_memory(subject \"user\", predicate \"wanted\", object \"a cheap trip to the Canary \
-     Islands\") and store_memory(\"user\", \"prefers\", \"cheap travel\"). \"I moved to Madrid \
-     last year\" -> store_memory(\"user\", \"lives in\", \"Madrid\"). \"My sister Ana is a \
-     nurse\" -> store_memory(\"Ana\", \"works as\", \"nurse\"). \"Do you know the Canary \
-     Islands?\" -> no tool call. \"Can you recommend a book?\" -> no tool call.\n\
+     Store only what the LAST message itself says. Facts from the earlier messages were \
+     already stored; do not store them again, and never store anything that is not in the \
+     LAST message, including anything written in these instructions. If the LAST message only \
+     answers the assistant's question with a detail (a place, a date, a choice), store that \
+     detail as the fact, with the full detail in the object (for example the chosen place, not \
+     just \"a trip\"). A question, a request or small talk gets no tool call at all.\n\
      \n\
      If the user says a previously known fact is wrong, outdated or should be forgotten, call \
      forget_memory with its subject (and predicate and object when known). Do not answer in \
@@ -391,8 +397,9 @@ mod tests {
     assert_eq!(messages[1].role, "user");
     assert_eq!(
       messages[1].content,
-      "The user's messages, oldest first:\nuser: I moved to Madrid\nuser: Great, my sister lives there too\n"
+      "The user's messages, oldest first:\nearlier (context only, already handled): I moved to Madrid\nLAST (store facts from this one): Great, my sister lives there too\n"
     );
+    assert!(!messages[0].content.contains("cheap"), "no copyable example content in the instruction");
     assert!(!messages[1].content.contains("Prado"), "assistant replies never reach the extractor");
   }
 
@@ -453,7 +460,7 @@ mod tests {
     let long = "x".repeat(MAX_CHARS + 10);
     let messages = messages(&[msg("user", &long)], "en").unwrap();
     let line = messages[1].content.lines().nth(1).unwrap();
-    assert_eq!(line.chars().count(), "user: ".len() + MAX_CHARS + 1);
+    assert_eq!(line.chars().count(), "LAST (store facts from this one): ".len() + MAX_CHARS + 1);
     assert!(line.ends_with('…'));
   }
 
