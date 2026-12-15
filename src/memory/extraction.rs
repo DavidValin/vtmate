@@ -106,11 +106,16 @@ pub fn spawn(
           );
           return;
         }
-        if !answer_is_yes(&answer) {
-          crate::log::log(
-            "debug",
-            &format!("memory: pre-check found no fact to remember ({})", answer.trim()),
-          );
+        let yes = answer_is_yes(&answer);
+        crate::log::log(
+          "info",
+          &format!(
+            "memory: pre-check {} for the last message (model said: {:?})",
+            if yes { "passed" } else { "found no fact to remember" },
+            answer.trim().chars().take(60).collect::<String>()
+          ),
+        );
+        if !yes {
           return;
         }
       }
@@ -259,11 +264,13 @@ pub fn precheck_messages(history_tail: &[ChatMessage]) -> Option<Vec<ChatMessage
       role: "system".to_string(),
       content: "You are the filter in front of an assistant's long-term memory. You will see the \
                 user's recent messages; only the one marked LAST matters, the others are context. \
-                Does the LAST message state a fact worth remembering about the user, about the \
-                people and things in their life, or about what they did, want or decided? \
-                Questions, requests, commands, greetings, small talk, opinions about the assistant \
-                and things merely asked about are NOT facts. Reply with exactly one word, in \
-                English: yes or no."
+                Does the LAST message tell you something about the user that is worth remembering \
+                later: a fact about them, a wish or plan (\"I want to visit...\", \"I would like\"), \
+                a preference or taste, something they did or decided, or a fact about the people \
+                and things in their life? Answer yes for any of those. Answer no when the message \
+                is only a question to the assistant, a request or command (\"tell me\", \
+                \"translate\"), a greeting, small talk, or an opinion about the assistant. Reply \
+                with exactly one word, in English: yes or no."
         .to_string(),
       ..Default::default()
     },
@@ -275,16 +282,28 @@ pub fn precheck_messages(history_tail: &[ChatMessage]) -> Option<Vec<ChatMessage
   ])
 }
 
-/// Whether a pre-check reply means "yes" (first word, a few languages, any
-/// punctuation or casing; anything else counts as no).
+/// Whether a pre-check reply means "yes": the first yes/no word in the reply
+/// decides, whatever markdown, quotes, newlines or a `<think>` block the model
+/// wrapped it in; a few languages are accepted. No yes/no word at all counts
+/// as no.
 pub fn answer_is_yes(answer: &str) -> bool {
-  let first: String = answer
-    .trim()
+  // Skip a reasoning block, if the model emitted one despite think = false.
+  let visible = match answer.rfind("</think>") {
+    Some(end) => &answer[end + "</think>".len()..],
+    None => answer,
+  };
+  for word in visible
     .to_lowercase()
-    .chars()
-    .take_while(|c| c.is_alphabetic())
-    .collect();
-  matches!(first.as_str(), "yes" | "sí" | "si" | "oui" | "ja" | "sim" | "да")
+    .split(|c: char| !c.is_alphabetic())
+    .filter(|w| !w.is_empty())
+  {
+    match word {
+      "yes" | "sí" | "si" | "oui" | "ja" | "sim" | "да" | "yeah" | "yep" => return true,
+      "no" | "non" | "nein" | "não" | "нет" | "nope" => return false,
+      _ => {}
+    }
+  }
+  false
 }
 
 /// English name of an agent `language` code, for prompts; the code itself when unknown.
@@ -377,11 +396,32 @@ mod tests {
     assert!(!check[1].content.contains("Nice"));
     assert!(precheck_messages(&[msg("assistant", "x")]).is_none());
 
-    for yes in ["yes", "Yes.", "YES, it does", " sí", "Si", "oui"] {
-      assert!(answer_is_yes(yes), "{yes}");
+    for yes in [
+      "yes",
+      "Yes.",
+      "YES, it does",
+      " sí",
+      "Si",
+      "oui",
+      "**Yes**",
+      "\"Yes\"",
+      "\n\nYes",
+      "Answer: yes",
+      "<think>the user states a plan, so...</think>\nYes",
+    ] {
+      assert!(answer_is_yes(yes), "{yes:?}");
     }
-    for no in ["no", "No.", "Nope", "", "The message is a question", "yesterday"] {
-      assert!(!answer_is_yes(no), "{no}");
+    for no in [
+      "no",
+      "No.",
+      "Nope",
+      "",
+      "The message is a question",
+      "yesterday",
+      "**No**, it is a question",
+      "<think>yes it could be... no</think> No",
+    ] {
+      assert!(!answer_is_yes(no), "{no:?}");
     }
   }
 

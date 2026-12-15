@@ -627,9 +627,36 @@ fn notify_ui(text: String) {
       .lock()
       .unwrap_or_else(|p| p.into_inner())
       .push(text);
+    schedule_flush_when_idle();
     return;
   }
   send_notice(&text);
+}
+
+/// Extraction usually finishes while the reply is still being spoken, so the
+/// turn-end flush has already run. One waiter thread at a time watches
+/// `reply_in_flight` and flushes the held notices as soon as it clears.
+fn schedule_flush_when_idle() {
+  use std::sync::atomic::{AtomicBool, Ordering};
+  static WAITING: AtomicBool = AtomicBool::new(false);
+  if WAITING.swap(true, Ordering::SeqCst) {
+    return;
+  }
+  std::thread::spawn(|| {
+    let started = std::time::Instant::now();
+    loop {
+      std::thread::sleep(std::time::Duration::from_millis(200));
+      let in_flight = crate::state::GLOBAL_STATE
+        .get()
+        .map_or(false, |s| s.reply_in_flight.load(Ordering::Relaxed));
+      // A reply never takes minutes; after that, show the notices anyway.
+      if !in_flight || started.elapsed() > std::time::Duration::from_secs(180) {
+        break;
+      }
+    }
+    WAITING.store(false, Ordering::SeqCst);
+    flush_ui_notices();
+  });
 }
 
 /// Show the notices held back during the reply that just finished.
