@@ -1614,8 +1614,6 @@ fn react_loop_inner(
         let _ = tx_ui.send("line|".to_string());
         output
       };
-      // Notify UI of tool call
-      let _ = tx_ui.send("line|\n\x1b[32m".to_string());
 
       react_messages.push(ChatMessage {
         role: "tool".to_string(),

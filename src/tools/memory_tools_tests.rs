@@ -21,7 +21,10 @@ use std::hash::{Hash, Hasher};
 /// small cosine distance, disjoint words a distance of 1. The words this test
 /// uses get their own dimension so no hash collision can blur the distances.
 fn fake_embed(text: &str) -> Vec<f32> {
-  const KNOWN: &[&str] = &["david", "lives", "in", "madrid", "spain", "likes", "coffee", "zebra", "quantum"];
+  const KNOWN: &[&str] = &[
+    "david", "lives", "in", "madrid", "spain", "likes", "coffee", "zebra", "quantum", "ana", "lisbon",
+    "teleported", "to", "said", "is", "married", "related",
+  ];
   let mut v = vec![0f32; 64];
   for word in text
     .to_lowercase()
@@ -69,12 +72,6 @@ fn store_recall_and_forget_through_the_tools() {
   // Argument validation.
   assert!(StoreMemoryTool::new().handle(&json!({ "subject": "David" })).is_err());
   assert!(StoreMemoryTool::new().handle(&json!({ "subject": " ", "predicate": "likes", "object": "x" })).is_err());
-  let err = StoreMemoryTool::new()
-    .handle(&json!({ "subject": "David", "predicate": "teleported to", "object": "Madrid" }))
-    .unwrap_err()
-    .to_string();
-  assert!(err.contains("Unknown predicate 'teleported to'"), "{err}");
-  assert!(err.contains("lives in"), "lists the allowed predicates: {err}");
   assert!(ForgetMemoryTool::new().handle(&json!({})).is_err());
   assert!(RememberTool::new().handle(&json!({})).is_err());
 
@@ -108,6 +105,22 @@ fn store_recall_and_forget_through_the_tools() {
   assert!(!out.contains("coffee"), "{out}");
   let none = RememberTool::new().handle(&json!({ "query": "zebra quantum" })).unwrap();
   assert!(none.starts_with("No stored memories"), "{none}");
+
+  // An invented predicate is never refused: it maps to the closest configured
+  // one (with the fake embedder, "said to" is the only one sharing a word with
+  // "teleported to"), the reply says so, and the unit is stored under it.
+  let mapped = StoreMemoryTool::new()
+    .handle(&json!({ "subject": "Ana", "predicate": "Teleported_To", "object": "Lisbon" }))
+    .unwrap();
+  assert!(mapped.starts_with("Stored memory: Ana said to Lisbon (predicate 'teleported to' is not allowed, used the closest allowed one 'said to'"), "{mapped}");
+  assert!(mapped.contains("allowed: "), "{mapped}");
+  crate::memory::with_memory(|m| {
+    assert_eq!(m.get_by_predicate("said to").len(), 1);
+    assert_eq!(m.len(), 3);
+    Ok(())
+  })
+  .unwrap();
+  ForgetMemoryTool::new().handle(&json!({ "subject": "Ana" })).unwrap();
 
   // Forget: narrowed, nothing, then everything about the subject.
   let forgot = ForgetMemoryTool::new()

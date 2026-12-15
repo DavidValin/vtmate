@@ -899,7 +899,7 @@ pub async fn llama_server_stream_response_into(
           .and_then(|f| f.get("arguments"))
           .and_then(|a| a.as_str())
           .unwrap_or("");
-        crate::log::send_line(&format!("\n\x1b[32m {} called with {}", name, args));
+        crate::log::log("debug", &format!("tool call {} with {}", name, args));
         cb(tc);
       }
     }
@@ -1124,8 +1124,8 @@ pub async fn llama_server_stream_response_into(
                       if let Some(func) = tc.get("function") {
                         if let Some(name) = func.get("name").and_then(|v| v.as_str()) {
                           let args = func.get("arguments").and_then(|v| v.as_str()).unwrap_or("");
-                          let msg = format!("\n\x1b[32m {} called with {}", name, args);
-                          crate::log::send_line(&msg);
+                          let msg = format!("tool call {} with {}", name, args);
+                          crate::log::log("debug", &msg);
                         }
                       }
                       cb(tc);

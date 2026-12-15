@@ -53,13 +53,9 @@ impl Tool for StoreMemoryTool {
       .filter(|s| !s.is_empty())
       .ok_or("Missing or invalid 'object'")?;
 
-    let predicate = crate::memory::predicate(predicate_name).ok_or_else(|| {
-      format!(
-        "Unknown predicate '{}'. Allowed predicates: {}",
-        predicate_name,
-        crate::memory::predicate_names().join(", ")
-      )
-    })?;
+    // Never refuse a fact for its predicate: an unknown one is mapped to the
+    // closest configured predicate, and the reply says so.
+    let (predicate, mapped_from) = crate::memory::resolve_predicate(predicate_name)?;
 
     // Optional fields
     let location = tool_call_args
@@ -86,10 +82,19 @@ impl Tool for StoreMemoryTool {
 
     // Embed and persist through the process-wide store
     let fact = format!("{} {} {}", subject, predicate.name, object);
+    let note = match mapped_from {
+      Some(original) => format!(
+        " (predicate '{}' is not allowed, used the closest allowed one '{}'; allowed: {})",
+        original,
+        predicate.name,
+        crate::memory::predicate_names().join(", ")
+      ),
+      None => String::new(),
+    };
     Ok(match crate::memory::remember_unit(unit)? {
-      crate::memory::Stored::New(_) => format!("Stored memory: {fact}"),
+      crate::memory::Stored::New(_) => format!("Stored memory: {fact}{note}"),
       crate::memory::Stored::Refreshed(_) => {
-        format!("Already known, refreshed instead of duplicating: {fact}")
+        format!("Already known, refreshed instead of duplicating: {fact}{note}")
       }
     })
   }
@@ -99,7 +104,7 @@ impl Tool for StoreMemoryTool {
       "type": "function",
       "function": {
         "name": "store_memory",
-        "description": "Use this tool to store relevant memories from the latest user message that can be useful in the future. Use accurate Subject and Object and pick the right Predicate from the allowed values.",
+        "description": "Use this tool to store relevant memories from the latest user message that can be useful in the future. Use accurate Subject and Object. The Predicate MUST be one of the allowed values listed in its enum, written exactly as listed; never invent a predicate.",
         "parameters": {
           "type": "object",
           "properties": {

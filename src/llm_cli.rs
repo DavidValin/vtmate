@@ -267,7 +267,7 @@ fn dispatch_tool_event(
         .pointer("/function/arguments")
         .and_then(|a| a.as_str())
         .unwrap_or("");
-      crate::log::send_line(&format!("\n\x1b[32m {} called with {}", name, args));
+      crate::log::log("debug", &format!("tool call {} with {}", name, args));
       if let Some(cb) = on_tool_call.as_mut() {
         cb(&call);
       }

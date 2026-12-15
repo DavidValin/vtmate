@@ -395,12 +395,12 @@ impl Memory {
   // ----------------------------------------------------------------
 
   fn empty_hnsw(expected: usize) -> Hnsw<'static, f32, DistCosine> {
-    let expected = expected.max(1000);
-    let max_layer = 16.min(((expected as f32).ln().trunc() as usize).max(1));
+    // `max_layer` must be hnsw_rs's NB_LAYER_MAX (16): its dump refuses any
+    // other layer count ("unexpected error"), and reload expects the same.
     Hnsw::new(
       HNSW_MAX_NB_CONNECTION,
-      expected,
-      max_layer,
+      expected.max(1000),
+      HNSW_MAX_LAYER,
       HNSW_EF_CONSTRUCTION,
       DistCosine {},
     )
@@ -627,7 +627,7 @@ pub fn predicate_names() -> Vec<String> {
 
 /// The configured predicate called `name` (case-insensitive), with its inverse.
 pub fn predicate(name: &str) -> Option<Predicate> {
-  let wanted = name.trim().to_lowercase();
+  let wanted = normalize_predicate_name(name);
   settings()
     .predicates
     .iter()
@@ -636,6 +636,79 @@ pub fn predicate(name: &str) -> Option<Predicate> {
       name: p.clone(),
       inverse: i.clone(),
     })
+}
+
+/// A configured predicate for whatever the model wrote: the exact one when it
+/// exists, else the configured predicate whose meaning is closest (by the
+/// same sentence embeddings recall uses). A memory is never refused for its
+/// predicate; the mapping is logged and returned so the caller can report it.
+/// Errors only when the embedding model is unavailable.
+pub fn resolve_predicate(name: &str) -> anyhow::Result<(Predicate, Option<String>)> {
+  if let Some(p) = predicate(name) {
+    return Ok((p, None));
+  }
+  let wanted = normalize_predicate_name(name);
+  anyhow::ensure!(!wanted.is_empty(), "empty predicate");
+  let query = crate::embedding::embed_query(&wanted)?;
+  let table = predicate_embeddings()?;
+  let (best_idx, best_dist) = table
+    .iter()
+    .enumerate()
+    .map(|(i, e)| (i, cosine_distance(&query, e)))
+    .min_by(|a, b| a.1.total_cmp(&b.1))
+    .ok_or_else(|| anyhow::anyhow!("no predicates configured"))?;
+  let (p, i) = &settings().predicates[best_idx];
+  crate::log::log(
+    "info",
+    &format!("memory: predicate '{wanted}' is not configured, using the closest one '{p}' (distance {best_dist:.3})"),
+  );
+  Ok((
+    Predicate {
+      name: p.clone(),
+      inverse: i.clone(),
+    },
+    Some(wanted),
+  ))
+}
+
+/// Lower-case, single-spaced, without the punctuation and leading "to" models
+/// sometimes add ("Lives_In", "lives in:", "to live in").
+fn normalize_predicate_name(name: &str) -> String {
+  let cleaned: String = name
+    .trim()
+    .to_lowercase()
+    .chars()
+    .map(|c| if c == '_' || c == '-' { ' ' } else { c })
+    .filter(|c| c.is_alphanumeric() || c.is_whitespace() || *c == '\'')
+    .collect();
+  cleaned
+    .split_whitespace()
+    .collect::<Vec<_>>()
+    .join(" ")
+}
+
+/// Embeddings of the configured predicate names, computed once per process.
+fn predicate_embeddings() -> anyhow::Result<&'static Vec<Vec<f32>>> {
+  static TABLE: OnceLock<Vec<Vec<f32>>> = OnceLock::new();
+  if let Some(t) = TABLE.get() {
+    return Ok(t);
+  }
+  let mut table = Vec::with_capacity(settings().predicates.len());
+  for (p, _) in &settings().predicates {
+    table.push(crate::embedding::embed_query(p)?);
+  }
+  Ok(TABLE.get_or_init(|| table))
+}
+
+fn cosine_distance(a: &[f32], b: &[f32]) -> f32 {
+  let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+  let na = a.iter().map(|x| x * x).sum::<f32>().sqrt();
+  let nb = b.iter().map(|x| x * x).sum::<f32>().sqrt();
+  if na == 0.0 || nb == 0.0 {
+    1.0
+  } else {
+    (1.0 - dot / (na * nb)).max(0.0)
+  }
 }
 
 /// Embed and store a unit, or refresh the existing one stating the same fact.
@@ -722,6 +795,8 @@ const META_NEXT_ID: &[u8] = b"next_id";
 const META_DIM: &[u8] = b"dim";
 const HNSW_BASENAME: &str = "index";
 const HNSW_MAX_NB_CONNECTION: usize = 16;
+/// hnsw_rs's NB_LAYER_MAX; the only layer count its dump format accepts.
+const HNSW_MAX_LAYER: usize = 16;
 const HNSW_EF_CONSTRUCTION: usize = 200;
 
 fn id_key(id: u64) -> [u8; 8] {

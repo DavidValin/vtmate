@@ -137,10 +137,14 @@ pub fn messages(history_tail: &[ChatMessage], language: &str) -> Option<Vec<Chat
      between the user and the assistant. Extract the facts worth remembering from the LAST user \
      message only; use the earlier lines just to resolve references (names, places, \"it\", \
      \"there\", \"yes, do that\"). Store each fact with the store_memory tool, writing subject \
-     and object in {}. If the user says a previously known fact is wrong, outdated or should be \
-     forgotten, call forget_memory with its subject (and predicate and object when known). \
-     Only call a tool when there is something concrete to store or forget; do not answer in prose.",
-    language_name(language)
+     and object in {}. The predicate MUST be exactly one of these, and nothing else: {}. \
+     Pick the closest one; for a plain fact about someone use a state predicate such as \
+     \"is\", \"has\", \"likes\", \"lives in\" or \"works at\". If the user says a previously \
+     known fact is wrong, outdated or should be forgotten, call forget_memory with its subject \
+     (and predicate and object when known). Only call a tool when there is something concrete \
+     to store or forget; do not answer in prose.",
+    language_name(language),
+    crate::memory::predicate_names().join(", ")
   );
   Some(vec![
     ChatMessage {
