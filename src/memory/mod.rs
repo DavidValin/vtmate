@@ -414,6 +414,16 @@ impl Memory {
     Ok(removed)
   }
 
+  /// Every unit with its id, oldest first.
+  pub fn all_with_ids(&self) -> Vec<(u64, KnowledgeUnit)> {
+    self
+      .units
+      .iter()
+      .filter_map(|item| item.ok())
+      .filter_map(|(k, v)| decode_unit(&v).map(|u| (be_u64(&k), u)))
+      .collect()
+  }
+
   /// Every unit, oldest first.
   pub fn all(&self) -> Vec<KnowledgeUnit> {
     self

@@ -143,6 +143,9 @@ pub struct StateView {
   /// agents file; the client only renders this copy.
   #[serde(default)]
   pub settings: Option<crate::settings_ui::SettingsUi>,
+  /// The memory browser popup while it is open, mirrored the same way.
+  #[serde(default)]
+  pub memory: Option<crate::memory_ui::MemoryUi>,
 }
 
 impl StateView {
@@ -187,6 +190,10 @@ impl StateView {
       settings: {
         let settings = state.settings_ui.lock().unwrap();
         settings.open.then(|| settings.clone())
+      },
+      memory: {
+        let memory = state.memory_ui.lock().unwrap();
+        memory.open.then(|| memory.clone())
       },
     }
   }
@@ -269,6 +276,7 @@ impl StateView {
     *state.save_modal_focus.lock().unwrap() = self.save_modal_focus;
     *state.save_modal_folder.lock().unwrap() = self.save_modal_folder.clone();
     *state.settings_ui.lock().unwrap() = self.settings.clone().unwrap_or_default();
+    *state.memory_ui.lock().unwrap() = self.memory.clone().unwrap_or_default();
   }
 }
 

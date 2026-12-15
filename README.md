@@ -288,6 +288,7 @@ echo "How to fly without wings?" | vtmate -i -
 * Press double `u` to undo last response
 * You can switch agents in realtime by pressing `ARROW_LEFT` / `ARROW_RIGHT` keyword arrows (you need at least 2 agents defined in `~/vtmate/settings`).
 * You can change the voice speed by pressing `ARROW_UP` / `ARROW_DOWN`
+* Press `m` to browse the assistant's long-term memory in a popup: every memory with its date, agent and content coloured by part, `↑`/`↓` to move, `e` to edit one, `d` to delete one, `Tab` to filter by agent (see [Memory](#memory))
 * Press `Control+S` to add, edit or remove agents without leaving the conversation (see [Configure agents](#configure-agents))
 * Press `Control+E` to start (or stop) saving the running conversation without leaving it or restarting it: pick `.txt` + `.wav`, the html player, or both, from a popup. While a save is running, the same popup shows the folder it is writing to and a "Stop recording" button
 * Be able to save the conversation in a wav and text file by adding `-s` option. It will save it in `~/.vtmate/conversations` folder
@@ -607,6 +608,8 @@ An agent whose `language` is `es` then stores facts with the Spanish names, sees
 * `agent`: an agent recalls only the memories stored during its own turns, the same fact stored by two agents is kept once per agent, and `forget_memory` only removes the current agent's copy. Right for role-play or debate agents whose "facts" belong to their persona.
 
 Switching between the two loses nothing, since the tag is always stored: memories from before the switch simply become visible or hidden according to the new rule.
+
+**Browse and edit from the terminal.** Press `m` during a conversation to open the memory browser over the conversation: one memory per row with its date, the agent that stored it, and subject, predicate, object and location each in its own colour, newest at the bottom. `↑`/`↓` (and `PgUp`/`PgDn`, `Home`/`End`) move, `Tab` or `←`/`→` cycle the agent filter (all agents, then one at a time), `e` or `Enter` opens the selected memory in a small form where subject, object and location are typed and the predicate is picked with `←`/`→` from the allowed list, `d` deletes the selected memory after a `y`/`n` confirmation, `r` reloads, `Esc` closes. Edits and deletions made here apply immediately and are not part of Undo. The microphone is gated while the popup is open, so what you type is not heard as speech. (Ctrl+M is the same key as Enter in a terminal, which is why the plain `m` is used, like `u` for undo.)
 
 Inspect the memory from the command line:
 

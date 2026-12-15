@@ -35,6 +35,7 @@ mod tts;
 mod ui;
 mod util;
 mod memory;
+mod memory_ui;
 mod embedding;
 
 use crate::conversation::Command;

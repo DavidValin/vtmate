@@ -1308,16 +1308,16 @@ fn default_agent() -> AgentSettings {
 // Rendering
 // ------------------------------------------------------------------
 
-const BG: &str = "\x1b[48;5;234m";
-const BG_ROW: &str = "\x1b[48;5;238m";
-const FG: &str = "\x1b[97m";
-const DIM: &str = "\x1b[90m";
-const YELLOW: &str = "\x1b[33m";
-const RED: &str = "\x1b[91m";
-const GREEN: &str = "\x1b[92m";
-const CYAN: &str = "\x1b[96m";
+pub(crate) const BG: &str = "\x1b[48;5;234m";
+pub(crate) const BG_ROW: &str = "\x1b[48;5;238m";
+pub(crate) const FG: &str = "\x1b[97m";
+pub(crate) const DIM: &str = "\x1b[90m";
+pub(crate) const YELLOW: &str = "\x1b[33m";
+pub(crate) const RED: &str = "\x1b[91m";
+pub(crate) const GREEN: &str = "\x1b[92m";
+pub(crate) const CYAN: &str = "\x1b[96m";
 /// Back to the default foreground, keeping the popup's background.
-const OFF: &str = "\x1b[39m";
+pub(crate) const OFF: &str = "\x1b[39m";
 
 /// Columns of the agent list: heading, narrowest it may get, and the width it
 /// wants. The system prompt takes whatever room is left after them.
@@ -1370,6 +1370,25 @@ pub fn draw<W: Write>(out: &mut W, ui: &SettingsUi, buffer: &[String], active_na
     }
   };
 
+  draw_frame(out, buffer, &title, lines, footer);
+}
+
+/// Draw a popup frame with `title`, body `lines` and a `footer` that is never
+/// cut, centred over the dimmed conversation `buffer`. Shared by every popup
+/// built like this one (the memory browser reuses it).
+pub(crate) fn draw_frame<W: Write>(
+  out: &mut W,
+  buffer: &[String],
+  title: &str,
+  lines: Vec<String>,
+  footer: Vec<String>,
+) {
+  let (cols, rows) = terminal::size().unwrap_or((80, 24));
+  if cols < 34 || rows < 10 {
+    return;
+  }
+  let width = cols.saturating_sub(4).min(120).max(30);
+  let inner = width as usize - 4;
   // the bottom bar keeps the last row; the footer (buttons, shortcuts) is
   // never the part that gets cut when the terminal is short
   let room = (rows.saturating_sub(1) as usize).saturating_sub(2);
@@ -1936,7 +1955,7 @@ fn field_value(
 }
 
 /// A one line text input, scrolled so the caret is always visible.
-fn text_box(text: &str, caret: usize, focused: bool, width: usize) -> String {
+pub(crate) fn text_box(text: &str, caret: usize, focused: bool, width: usize) -> String {
   let room = width.saturating_sub(2).max(4);
   let chars: Vec<char> = text.chars().collect();
   let caret = caret.min(chars.len());
@@ -2253,7 +2272,7 @@ pub fn cut(text: &str, max: usize) -> String {
 /// longer, padded with `fill` when it is shorter. Colour codes are copied
 /// through and take no room; the caller ends every row with a full reset, so
 /// a code left open by the cut cannot leak into the next one.
-fn pad(text: &str, width: usize, fill: char) -> String {
+pub(crate) fn pad(text: &str, width: usize, fill: char) -> String {
   let mut out = String::with_capacity(text.len());
   let mut visible = 0usize;
   let mut chars = text.chars();
@@ -2280,7 +2299,7 @@ fn pad(text: &str, width: usize, fill: char) -> String {
 
 /// The conversation lines behind the popup are dimmed as a whole, so their
 /// own colours have to go.
-fn strip_ansi(text: &str) -> String {
+pub(crate) fn strip_ansi(text: &str) -> String {
   let mut out = String::with_capacity(text.len());
   let mut chars = text.chars();
   while let Some(c) = chars.next() {
@@ -2298,7 +2317,7 @@ fn strip_ansi(text: &str) -> String {
 }
 
 /// First row to show so that `cursor` is inside a window of `room` rows.
-fn scroll_for(cursor: usize, total: usize, room: usize) -> usize {
+pub(crate) fn scroll_for(cursor: usize, total: usize, room: usize) -> usize {
   if total <= room || cursor < room {
     return 0;
   }

@@ -180,6 +180,9 @@ pub struct AppState {
   pub daemon_mode: AtomicBool,
   /// The Ctrl+S settings popup: closed, or the agent list / form being edited.
   pub settings_ui: Arc<Mutex<crate::settings_ui::SettingsUi>>,
+  /// The `m` memory browser popup: closed, or the list / edit form / delete
+  /// confirmation being shown.
+  pub memory_ui: Arc<Mutex<crate::memory_ui::MemoryUi>>,
   /// `--ptt` as it was given on the command line. It overrides what the file
   /// says, at startup and every time the settings popup reloads it.
   pub ptt_override: Mutex<Option<bool>>,
@@ -260,6 +263,7 @@ impl AppState {
       tts_read_active: Arc::new(AtomicBool::new(false)),
       daemon_mode: AtomicBool::new(false),
       settings_ui: Arc::new(Mutex::new(crate::settings_ui::SettingsUi::default())),
+      memory_ui: Arc::new(Mutex::new(crate::memory_ui::MemoryUi::default())),
       ptt_override: Mutex::new(None),
     }
   }

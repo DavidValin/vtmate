@@ -241,3 +241,26 @@ any language back to the canonical predicate (exact), and `resolve_predicate`
 falls back to the closest name in the agent's language by embedding
 (cached per language). Import resolves against the canonical names; the
 CLI prints canonical names.
+
+## 13. Memory browser popup (`m`)
+
+`src/memory_ui.rs`, built like the settings popup: the model (`MemoryUi` in
+`AppState`, mirrored to attached daemon terminals through the ipc snapshot),
+key handling (`handle_key`, returning `memory_update` / `memory_hide`
+messages) and drawing (`draw`, on `settings_ui::draw_frame`, whose helpers
+and colours became `pub(crate)` for this). The keyboard thread opens it on a
+plain `m` (Ctrl+M is Enter in a terminal) and routes every key to it while it
+is open; the UI thread renders it on `memory_show` / `memory_update`, over
+the dimmed conversation, and after any other message while it is up.
+
+List screen: rows from `Memory::all_with_ids`, oldest first, cursor on the
+newest at open; `colored_row` paints date (yellow), agent (grey), subject
+(green), predicate (blue, worded in the live agent's language), object
+(magenta), location (cyan); an agent filter cycles through the distinct
+agents. Edit screen: subject / object / location text boxes with a caret,
+predicate cycled through the canonical list and shown localized; Enter
+re-embeds and stores the unit (remove + store, same agent and timestamp),
+Esc cancels. Delete asks `y`/`n`. Store changes are decided under the popup
+lock and applied outside it (`Action`), then the list reloads. They are
+deliberate user actions outside any turn, so Undo does not revert them. The
+microphone is gated while the popup is open and restored on close.
