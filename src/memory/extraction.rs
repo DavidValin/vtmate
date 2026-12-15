@@ -107,15 +107,16 @@ pub const MESSAGES: usize = 6;
 pub const MAX_CHARS: usize = 1500;
 
 /// The request for the background memory extraction call: an instruction and
-/// the tail of the conversation as one transcript, oldest first. The facts to
-/// store come from the last user message only; the earlier lines resolve
+/// the user's recent messages as one transcript, oldest first. Only what the
+/// user said is shown, so nothing the assistant replied can be stored as a
+/// fact; the facts come from the last message, the earlier ones resolve
 /// references. `None` when there is no user message to extract from.
 pub fn messages(history_tail: &[ChatMessage], language: &str) -> Option<Vec<ChatMessage>> {
   let spoken: Vec<&ChatMessage> = history_tail
     .iter()
-    .filter(|m| (m.role == "user" || m.role == "assistant") && !m.content.trim().is_empty())
+    .filter(|m| m.role == "user" && !m.content.trim().is_empty())
     .collect();
-  spoken.iter().rev().find(|m| m.role == "user")?;
+  spoken.last()?;
 
   let mut transcript = String::new();
   for m in spoken {
@@ -133,10 +134,12 @@ pub fn messages(history_tail: &[ChatMessage], language: &str) -> Option<Vec<Chat
   }
 
   let instruction = format!(
-    "You maintain the assistant's long-term memory. You will receive the end of a conversation \
-     between the user and the assistant. Extract the facts worth remembering from the LAST user \
-     message only; use the earlier lines just to resolve references (names, places, \"it\", \
-     \"there\", \"yes, do that\"). Store each fact with the store_memory tool, writing subject \
+    "You maintain the assistant's long-term memory about the user. You will receive the user's \
+     recent messages (the assistant's replies are left out: only what the user said counts, \
+     never store anything the assistant said or that is not in these messages). Extract the \
+     facts worth remembering from the LAST message only; use the earlier ones just to resolve \
+     references (names, places, \"it\", \"there\", \"yes, do that\"). Store each fact with the \
+     store_memory tool, writing subject \
      and object in {}. The predicate MUST be exactly one of these, and nothing else: {}. \
      Pick the closest one; for a plain fact about someone use a state predicate such as \
      \"is\", \"has\", \"likes\", \"lives in\" or \"works at\". If the user says a previously \
@@ -154,7 +157,7 @@ pub fn messages(history_tail: &[ChatMessage], language: &str) -> Option<Vec<Chat
     },
     ChatMessage {
       role: "user".to_string(),
-      content: format!("Conversation, oldest first:\n{transcript}"),
+      content: format!("The user's messages, oldest first:\n{transcript}"),
       ..Default::default()
     },
   ])
@@ -212,10 +215,10 @@ mod tests {
   }
 
   #[test]
-  fn transcript_keeps_order_and_skips_tool_messages() {
+  fn transcript_has_only_user_messages_in_order() {
     let tail = vec![
       msg("user", "I moved to Madrid"),
-      msg("assistant", "Nice, how is it?"),
+      msg("assistant", "Nice, how is it? I hear the Prado is great."),
       msg("tool", "{\"ignored\": true}"),
       msg("user", "Great, my sister lives there too"),
       msg("assistant", ""),
@@ -224,11 +227,13 @@ mod tests {
     assert_eq!(messages.len(), 2);
     assert_eq!(messages[0].role, "system");
     assert!(messages[0].content.contains("in Spanish"));
+    assert!(messages[0].content.contains("lives in"), "lists the allowed predicates");
     assert_eq!(messages[1].role, "user");
     assert_eq!(
       messages[1].content,
-      "Conversation, oldest first:\nuser: I moved to Madrid\nassistant: Nice, how is it?\nuser: Great, my sister lives there too\n"
+      "The user's messages, oldest first:\nuser: I moved to Madrid\nuser: Great, my sister lives there too\n"
     );
+    assert!(!messages[1].content.contains("Prado"), "assistant replies never reach the extractor");
   }
 
   #[test]

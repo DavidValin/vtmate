@@ -705,6 +705,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     || args.get_memories_by_location.is_some()
     || args.query_memory.is_some()
   {
+    // Plain line-oriented output: raw mode was switched on above and would
+    // leave every line hanging where the previous one ended.
+    let _ = terminal::disable_raw_mode();
     process::exit(run_memory_cli(&args));
   }
 

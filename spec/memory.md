@@ -50,10 +50,11 @@ rewritten after each store.
 ## 5. LLM integration
 
 Store (`src/memory/extraction.rs`): after each spoken reply in conversation mode a background LLM call gets
-a transcript of the last 6 history messages (the latest user message and its
-reply plus two earlier turns, each cut at 1500 characters) with the
-`store_memory` and `forget_memory` tools. It is told to extract facts from the
-last user message only, to use the earlier lines to resolve references, and to
+a transcript of the user's messages among the last 6 history entries (the
+assistant's replies are left out, so nothing the assistant said can become a
+fact; each message cut at 1500 characters) with the `store_memory` and
+`forget_memory` tools. It is told to extract facts from the last message only,
+to use the earlier ones to resolve references, to
 write subject and object in the agent's `language`. Each `store_memory` call
 becomes a unit through `memory::remember_unit` (embed, then store). The call is
 skipped when the model is not known to accept tools

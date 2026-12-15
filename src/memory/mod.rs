@@ -234,8 +234,10 @@ impl Memory {
     }
 
     if let Some(sender) = TX_UI.get() {
+      // Leading newline: a `line|` message continues the current UI line
+      // (the end of the reply) unless it ends that line first.
       let _ = sender.send(format!(
-        "line|🧠 Memory saved: {} {} {}",
+        "line|\n\x1b[90m🧠 Memory saved: {} {} {}\x1b[0m",
         unit.subject, unit.predicate.name, unit.object
       ));
     }
