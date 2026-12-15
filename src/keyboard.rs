@@ -238,6 +238,27 @@ pub fn handle_key(k: &KeyEvent, ctx: &KeyCtx, st: &mut KeyLocalState) -> KeyOutc
     }
     return KeyOutcome::Continue;
   }
+  // So does the memory browser (its edit form takes typed text).
+  if crate::memory_ui::is_open(state) {
+    for message in crate::memory_ui::handle_key(state, k) {
+      let _ = ctx.tx_ui.send(message);
+    }
+    return KeyOutcome::Continue;
+  }
+
+  // `m` opens the memory browser (Ctrl+M cannot be told from Enter in a
+  // terminal, so the plain key is used, like `u` for undo).
+  if k.code == KeyCode::Char('m')
+    && !k.modifiers.contains(KeyModifiers::CONTROL)
+    && k.kind == KeyEventKind::Press
+    && !state.debate_modal_visible.load(Ordering::SeqCst)
+    && !state.save_modal_visible.load(Ordering::SeqCst)
+  {
+    for message in crate::memory_ui::open(state) {
+      let _ = ctx.tx_ui.send(message);
+    }
+    return KeyOutcome::Continue;
+  }
 
   if k.modifiers.contains(KeyModifiers::CONTROL) {
     // Ctrl+S opens the settings

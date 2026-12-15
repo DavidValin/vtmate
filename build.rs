@@ -341,6 +341,76 @@ fn ensure_speaker_model(home: &str, embedded_dest: &Path, is_release: bool) {
   );
 }
 
+// ---------------------------------------------------------------------------
+// Memory embedding model (intfloat/multilingual-e5-small, MIT, int8 ONNX export,
+// ~118 MB) - fetched from Hugging Face into $HOME/.vtmate/memory/embedding-model
+// and copied into OUT_DIR/embedded so assets.rs can include_bytes! it, the same
+// way the Supertonic 3 model is. src/embedding.rs runs it for long-term memory.
+// ---------------------------------------------------------------------------
+const MEMORY_EMBEDDING_HF_BASE: &str =
+  "https://huggingface.co/intfloat/multilingual-e5-small/resolve/main/onnx";
+
+// (remote file name, local file name, sha256)
+const MEMORY_EMBEDDING_FILES: &[(&str, &str, &str)] = &[
+  (
+    "model_qint8_avx512_vnni.onnx",
+    "model.onnx",
+    "dd476dd0c2514e9b9be83aeb3853fac0763e0bdf4a71645407587d77c48a2d88",
+  ),
+  (
+    "tokenizer.json",
+    "tokenizer.json",
+    "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39",
+  ),
+];
+
+fn ensure_memory_embedding_model(home: &str, embedded_dest: &Path, is_release: bool) {
+  let model_dir = Path::new(home)
+    .join(".vtmate")
+    .join("memory")
+    .join("embedding-model");
+
+  for &(remote, local, expected) in MEMORY_EMBEDDING_FILES {
+    let path = model_dir.join(local);
+    let url = format!("{}/{}", MEMORY_EMBEDDING_HF_BASE, remote);
+
+    let mut needs_download = !path.exists();
+    if !needs_download && is_release {
+      match sha256_hex(&path) {
+        Ok(h) if h == expected => println!("cargo:warning=File {} exists and checksum OK", local),
+        Ok(h) => {
+          println!(
+            "cargo:warning=Checksum mismatch for {} (expected {}, got {}), re-downloading",
+            local, expected, h
+          );
+          needs_download = true;
+        }
+        Err(e) => panic!("{}", e),
+      }
+    }
+    if needs_download {
+      download_to(&url, &path);
+      let got = sha256_hex(&path).expect("hash after download");
+      if got != expected {
+        panic!(
+          "Checksum mismatch for memory embedding file {}: expected {}, got {}",
+          local, expected, got
+        );
+      }
+      println!("cargo:warning=File {} downloaded and checksum OK", local);
+    }
+
+    let dest_path = embedded_dest.join("memory-embedding-model").join(local);
+    fs::create_dir_all(dest_path.parent().unwrap()).expect("Failed to create embedded model dir");
+    fs::copy(&path, &dest_path).expect("failed to copy memory embedding asset");
+    println!("cargo:rerun-if-changed={}", path.display());
+  }
+  println!(
+    "cargo:warning=Memory embedding model embedded from {}",
+    model_dir.display()
+  );
+}
+
 fn main() {
   // Linux: ALSA error-handler shim, see csrc/alsa_error_shim.c. Compiled with
   // the target C compiler (cc honours CC_<target> / CC from the build images).
@@ -505,6 +575,8 @@ fn main() {
   ensure_supertonic3_model(&home, &dest, is_release);
   // Speaker embedding model, for voice cloning identity matching
   ensure_speaker_model(&home, &dest, is_release);
+  // Sentence embedding model, for long-term memory recall
+  ensure_memory_embedding_model(&home, &dest, is_release);
 
   for &(src_rel, name) in &needed_files {
     if name == tarball_name {

@@ -85,6 +85,10 @@ pub fn spawn_detached(args: &Args) -> ! {
       plain_exit(1);
     }
   };
+  if let Err(e) = config::load_memory_settings(&settings_path) {
+    println!("✗ Failed to load settings: {}", e);
+    plain_exit(1);
+  }
 
   let exe = match std::env::current_exe() {
     Ok(p) => p,
@@ -365,6 +369,10 @@ pub fn run_foreground(args: &Args) -> ! {
     .unwrap_or_else(|e| fail_start(&e, EXIT_BAD_SETTINGS));
   let daemon_settings = config::load_daemon_settings(&settings_path)
     .unwrap_or_else(|e| fail_start(&e.to_string(), EXIT_BAD_SETTINGS));
+  crate::memory::configure(
+    config::load_memory_settings(&settings_path)
+      .unwrap_or_else(|e| fail_start(&e.to_string(), EXIT_BAD_SETTINGS)),
+  );
 
   // ---------------------------------------------------
   // global shortcuts: must all be free, else we do not start

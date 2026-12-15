@@ -154,6 +154,7 @@ pub fn spawn_ui_thread(
     let mut pending_stream: Vec<String> = Vec::new();
     let mut modal_visible = false;
     let mut settings_visible = false;
+    let mut memory_visible = false;
     let mut save_modal_visible = false;
     // A popup runs on the alternate screen, so neither it nor anything
     // scrolling underneath it reaches the primary screen's scrollback.
@@ -223,6 +224,8 @@ pub fn spawn_ui_thread(
           bottom_bar = reprint_history(&mut out, &buffer, &ui_state, &spinner, &status_line);
           if settings_visible {
             crate::settings_ui::render(&mut out, &buffer.wrapped);
+          } else if memory_visible {
+            crate::memory_ui::render(&mut out, &buffer.wrapped);
           } else if modal_visible {
             render_debate_modal(&mut out, &buffer.wrapped);
           } else if save_modal_visible {
@@ -359,6 +362,27 @@ pub fn spawn_ui_thread(
             );
           }
 
+          "memory_show" | "memory_update" => {
+            if !memory_visible {
+              memory_visible = true;
+              open_popup_screen(&mut out, &mut popup_on_alt, &mut resized_during_popup);
+            }
+            crate::memory_ui::render(&mut out, &buffer.wrapped);
+          }
+
+          "memory_hide" => {
+            memory_visible = false;
+            bottom_bar = close_popup_screen(
+              &mut out,
+              &mut popup_on_alt,
+              resized_during_popup,
+              &buffer,
+              &ui_state,
+              &spinner,
+              &status_line,
+            );
+          }
+
           "modal_hide" => {
             modal_visible = false;
             bottom_bar = close_popup_screen(
@@ -427,6 +451,8 @@ pub fn spawn_ui_thread(
         // underneath is an expected case for either.
         if settings_visible && !msg_type.starts_with("settings") {
           crate::settings_ui::render(&mut out, &buffer.wrapped);
+        } else if memory_visible && !msg_type.starts_with("memory") {
+          crate::memory_ui::render(&mut out, &buffer.wrapped);
         } else if modal_visible && !msg_type.starts_with("modal") {
           render_debate_modal(&mut out, &buffer.wrapped);
         } else if save_modal_visible && !msg_type.starts_with("save_modal") {

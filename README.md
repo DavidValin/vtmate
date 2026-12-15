@@ -66,6 +66,8 @@ https://github.com/user-attachments/assets/e295a496-d7cf-486e-a561-eea42277d8de
   - [Separate agents](#separate-agents)
   - [Custom voices](#custom-voices)
   - [Voice cloning](#voice-cloning)
+  - [Tools](#tools)
+  - [Memory](#memory)
   - [Model files](#model-files)
 - [Language support](#language-support)
 - [Acceleration support](#acceleration-support)
@@ -286,6 +288,7 @@ echo "How to fly without wings?" | vtmate -i -
 * Press double `u` to undo last response
 * You can switch agents in realtime by pressing `ARROW_LEFT` / `ARROW_RIGHT` keyword arrows (you need at least 2 agents defined in `~/vtmate/settings`).
 * You can change the voice speed by pressing `ARROW_UP` / `ARROW_DOWN`
+* Press `m` to browse the assistant's long-term memory in a popup: every memory with its date, agent and content coloured by part, `↑`/`↓` to move, `e` to edit one, `d` to delete one, `Tab` to filter by agent (see [Memory](#memory))
 * Press `Control+S` to add, edit or remove agents without leaving the conversation (see [Configure agents](#configure-agents))
 * Press `Control+E` to start (or stop) saving the running conversation without leaving it or restarting it: pick `.txt` + `.wav`, the html player, or both, from a popup. While a save is running, the same popup shows the folder it is writing to and a "Stop recording" button
 * Be able to save the conversation in a wav and text file by adding `-s` option. It will save it in `~/.vtmate/conversations` folder
@@ -515,6 +518,10 @@ Available tools:
 * `bash_command`: Executes a bash command on the host system
 * `search`: Searches the web for a term (q) and return a list of results (title+url)
 * `web_fetch`: Fetches a single web page using a url and returns a JSON containing its content and links
+* `remember`: Retrieves memories relevant to a query (see [Memory](#memory))
+* `store_memory` / `forget_memory`: Store or delete a memory on demand; both are also used automatically after each turn (see [Memory](#memory))
+
+Tool calling works with the local servers (`ollama`, `llama-server`, `openai-compatible-api`), with the hosted providers that speak the OpenAI protocol (`openai-api`, `groq-api`, `mistral-api`, `deepseek-api`, `openrouter-api`, `xai-api`) and with every `*-cli` provider. A cli has no function-calling API, so vtmate describes the tools in the system prompt and the model writes a call as a `<tool_call>{"name": ..., "arguments": {...}}</tool_call>` block, which vtmate executes and feeds back; the block is never spoken. `anthropic-api` and `google-api` answer without tools for now (a warning is logged once per agent).
 
 vtmate supports **dynamic HTTP request tools** — custom API call definitions loaded from JSON files. Each definition registers a new tool that the LLM can call.
 
@@ -550,11 +557,105 @@ Create a JSON file in `~/.vtmate/tools/http_requests/` with this structure:
 
 The `tool_definition` provides the JSON schema for the LLM tool call. The `tool_http_handler` translates the LLM's call into an actual HTTP request — values can reference call arguments with `PICK_FROM['key']` template syntax. Parameters with a `default` are optional; all others are required.
 
-To enable a tool for an agent, add its name to the `tools` setting in `~/.vtmate/settings`:
+To enable a tool for an agent, add its name to the `tools` setting of that `[agent]` in `~/.vtmate/agents`:
 
 ```ini
 tools = web_fetch, bash_command, search, get_weather
 ```
+
+###  Memory
+
+vtmate keeps a long-term memory across conversations. As soon as what you said is transcribed (conversation and debate turns alike), a silent background call asks the model to extract the facts worth keeping from your words alone, as `subject / predicate / object` units with an optional location and time, for example `David / lives in / Madrid`. Before each reply in conversation mode, the memories relevant to what you said are added to the system prompt, so the assistant can use them. Memory extraction needs a provider that can carry tool calls (see [Tools](#tools)).
+
+Memories are stored under `~/.vtmate/memory/` as binary data (a sled database with exact indexes on subject, predicate, object and location) plus a vector index for recall by meaning. Recall uses the multilingual `intfloat/multilingual-e5-small` sentence-embedding model (bundled with vtmate, ~100 languages), so a fact stored in one wording is found from another. The same fact is never stored twice: a repeat refreshes its timestamp instead. The model can also delete memories you say are wrong or outdated (`forget_memory`).
+
+Settings, in `~/.vtmate/settings`:
+
+```ini
+[memory]
+enabled = true        # store after each reply, recall before the next one
+recall_max = 3        # memories injected into the system prompt per turn
+scope = global        # global | agent, see below
+precheck = true       # yes/no "is there a fact here?" question before extracting, see below
+
+[predicates]
+# predicate = inverse. The model may only use these predicates when it stores
+# a memory; the inverse phrases the same fact from the object's side.
+said = was said by
+lives in = is home of
+likes = is liked by
+...
+```
+
+A fresh settings file comes with the full default list (events such as `said`, `wanted`, `planned`, and states such as `is`, `has`, `likes`, `lives in`, `works at`). Edit, add or remove lines freely; without the section the defaults apply.
+
+**Languages.** `[predicates]` is the canonical, English table: the names in it are what the store writes, whatever language an agent speaks. A `[predicates-<lang>]` section gives another language's wording for those same predicates, one line per predicate, `canonical = name | inverse`:
+
+```ini
+[predicates-es]
+lives in = vive en | es el hogar de
+likes = le gusta | gusta a
+said = dijo | fue dicho por
+```
+
+An agent whose `language` is `es` then stores facts with the Spanish names, sees them in its tool's list of allowed predicates, and gets its recalled memories worded in Spanish ("David vive en Madrid"), while the memory itself stays shared with every other agent because the stored predicate is the canonical one. A table can be partial: predicates it does not list keep their English wording. Spanish ships by default; add a table for any other language the same way. An agent whose language has no table uses the English names, with one warning in the log. The language code is the agent's `language` setting reduced to its base (`es-ES` counts as `es`).
+
+**A separate model for memory.** Extraction is a harder job than chatting, and a small conversational model often compresses facts badly. Each agent can name a `memory_model` in its `[agent]` section (or in the "Memory model" field of the `Control+S` form): a model on the same provider that runs the memory extraction and the pre-check instead of the agent's own model. Leave it empty and the agent's `model` is used.
+
+```ini
+[agent]
+name = main agent
+provider = ollama
+model = llama3.2:3b
+memory_model = llama3.1:8b
+```
+
+**Editing the memory settings in the popup.** In the `Control+S` popup, press `m` on the agent list to open the memory settings: the four switches (enabled, recall max, scope, pre-check) change with `←`/`→`, and below them the predicate table lists every predicate with its inverse and, when the running agent speaks a language that has a `[predicates-<lang>]` table, its wording in that language. `n` adds a predicate, `e` edits the selected one (its canonical name, inverse, and the translations), `d` deletes it, `Ctrl+S` or the Save button writes the sections to `~/.vtmate/settings` and applies them to the running memory at once; `Esc` goes back, asking first if there are unsaved changes.
+
+**Pre-check.** Small models are poor at holding back: given tools, they turn "do you know the Canary Islands?" into a memory. With `precheck = true` (the default) vtmate first asks the model a one-word question with no tools, whether the message states a fact worth remembering, and only runs the extraction on a yes. That is one extra short call per message; set `precheck = false` to skip it with a model that already shows restraint. Independently of this, a stored fact must still have a subject and object that look like a person, thing or value: questions, requests and whole sentences are refused.
+
+**Scope.** There is one memory store for all your agents, and every memory is tagged with the agent whose turn stored it. `scope` decides what an agent gets to see:
+
+* `global` (default): every agent recalls every memory. Right when the memories are facts about you that should follow you from the planner to the explainer.
+* `agent`: an agent recalls only the memories stored during its own turns, the same fact stored by two agents is kept once per agent, and `forget_memory` only removes the current agent's copy. Right for role-play or debate agents whose "facts" belong to their persona.
+
+Switching between the two loses nothing, since the tag is always stored: memories from before the switch simply become visible or hidden according to the new rule.
+
+**Browse and edit from the terminal.** Press `m` during a conversation to open the memory browser over the conversation: one memory per row with its date, the agent that stored it, and subject, predicate, object and location each in its own colour, newest at the bottom. `↑`/`↓` (and `PgUp`/`PgDn`, `Home`/`End`) move, `Tab` or `←`/`→` cycle the agent filter (all agents, then one at a time), `e` or `Enter` opens the selected memory in a small form where subject, object, location, agent and date are typed and the predicate is picked with `←`/`→` from the allowed list, `n` opens the same form empty to write a memory by hand (tagged with the running agent and dated now unless you change them; the date is local time as `2026-12-15 18:00`, or just the day), `d` deletes the selected memory after a `y`/`n` confirmation, `r` reloads, `Esc` closes. Edits and deletions made here apply immediately and are not part of Undo. The microphone is gated while the popup is open, so what you type is not heard as speech. (Ctrl+M is the same key as Enter in a terminal, which is why the plain `m` is used, like `u` for undo.)
+
+Inspect the memory from the command line:
+
+```
+vtmate --get-memories                          # every memory, oldest first
+vtmate --get-memories-by-subject "David"       # exact lookups, case-insensitive
+vtmate --get-memories-by-predicate "lives in"  # also by inverse: "is home of"
+vtmate --get-memories-by-object "Madrid"
+vtmate --get-memories-by-location "Spain"
+vtmate --get-memories-by-agent "main agent"    # stored during that agent's turns
+vtmate --query-memory "where does David live"  # nearest memories, with their distance
+```
+
+Each printed memory reads `[main agent] David lives in Madrid (in Spain, 2026-12-15 10:42)`, prefixed with the agent that stored it and coloured by part on a terminal (plain when piped). Undo (the same key that reverts the last message) also reverts the memories that message produced.
+
+Export and import memories, for backups, moving between machines or seeding facts by hand:
+
+```
+vtmate --export-memories memories.jsonl        # every memory, one JSON object per line (- for stdout)
+vtmate --import-memories memories.jsonl        # load them back (- for stdin)
+vtmate --import-memories facts.txt -a "main agent"
+```
+
+An export line looks like `{"subject":"David","predicate":"lives in","inverse":"is home of","object":"Madrid","location":"Spain","timestamp":1765795320,"agent":"main agent"}`; only `subject`, `predicate` and `object` are required when you write JSON yourself. For hand-written files the shorthand is one fact per line, `subject | predicate | object | location`, with the location optional; blank lines and lines starting with `#` are ignored:
+
+```
+David | lives in | Madrid | Spain
+David | likes | coffee
+Ana | works at | the hospital
+```
+
+Imported facts go through the same path as the model's: the predicate must be one of the configured ones (an unknown one is mapped to the closest, and the summary says so), each fact is embedded for recall, and a fact already stored is refreshed rather than duplicated, so importing the same file twice is harmless. Lines that name no agent are tagged with the agent given with `-a`, or left untagged. The exit code is 2 when any line was skipped, with the line numbers and reasons printed.
+
+Environment overrides: `VTMATE_MEMORY_DIRECTORY` (the store) and `VTMATE_MEMORY_EMBEDDING_DIRECTORY` (the embedding model files).
 
 ###  Model files
 
@@ -696,6 +797,22 @@ see:
 build_linux.sh
 build_macos.sh
 build_windows.ps1
+```
+
+## Testing
+
+Test tools:
+```
+cargo test \
+  --test glob_test \
+  --test grep_test \
+  --test read_file_test \
+  --test  apply_patch_test
+```
+
+Test all:
+```
+cargo test
 ```
 
 ## Testing

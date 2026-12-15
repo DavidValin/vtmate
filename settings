@@ -7,6 +7,170 @@ tts_background_combo = ctrl+alt+r
 stt_and_paste_background_ptt_combo = ctrl+alt+s
 llm_background_reset = ctrl+q
 
+[memory]
+# Long-term memory: facts extracted from each conversation turn, recalled
+# by meaning before the next reply.
+enabled = true
+# Memories injected into the system prompt per turn.
+recall_max = 3
+# Whose memories an agent recalls: `global` (every agent shares them, they
+# are facts about you) or `agent` (each agent only recalls, refreshes and
+# forgets what was stored during its own turns). Every memory is tagged
+# with the agent that stored it either way, so this can be changed later.
+scope = global
+# Before extracting, ask the model a one-word yes/no question: does the
+# message state a fact worth remembering? Questions, requests and small
+# talk then never reach the memory. One extra short call per turn.
+precheck = true
+
+[predicates]
+# predicate = inverse. The LLM may only use these predicates when it stores
+# a memory (subject, predicate, object); the inverse phrases the same fact
+# from the object's side, and both are searchable with
+# --get-memories-by-predicate. Edit, add or remove lines freely.
+believed = was believed by
+assumed = was assumed by
+made = was made by
+saw = was seen by
+heard = was heard by
+said = was said by
+said to = was told by
+failed at = was a failure of
+wanted = was wanted by
+thought = was thought by
+asked about = was asked about by
+planned = was planned by
+requested = was requested by
+ordered = was ordered by
+complained about = was complained about by
+occurred at = was the scene of
+created = was created by
+met with = met with
+destroyed = was destroyed by
+modified = was modified by
+examined = was examined by
+inspected = was inspected by
+evaluated = was evaluated by
+tested = was tested by
+analyzed = was analyzed by
+calculated = was calculated by
+estimated = was estimated by
+predicted = was predicted by
+performed = was performed by
+executed = was executed by
+completed = was completed by
+succeeded at = was a success of
+confirmed = was confirmed by
+approved = was approved by
+denied = was denied by
+received = was received by
+sent = was sent by
+delivered = was delivered by
+communicated = was communicated by
+informed = was informed by
+informed about = was informed about by
+questioned = was questioned by
+inquired about = was inquired about by
+participated in = had as participant
+attended = was attended by
+presented = was presented by
+displayed = was displayed by
+demonstrated = was demonstrated by
+is = describes
+is called = is the name of
+has = belongs to
+owns = is owned by
+likes = is liked by
+dislikes = is disliked by
+prefers = is preferred by
+is interested in = interests
+knows = is known by
+needs = is needed by
+uses = is used by
+lives in = is home of
+was born in = is the birthplace of
+works at = employs
+works as = is the occupation of
+studies = is studied by
+speaks = is spoken by
+is married to = is married to
+is friends with = is friends with
+is related to = is related to
+
+[predicates-es]
+# Spanish wording of the predicates above: canonical = name | inverse. An agent
+# with language = es stores and recalls with these; predicates missing here
+# keep their English wording. Add a [predicates-<lang>] table for any other
+# language the same way.
+believed = creyó | fue creído por
+assumed = supuso | fue supuesto por
+made = hizo | fue hecho por
+saw = vio | fue visto por
+heard = oyó | fue oído por
+said = dijo | fue dicho por
+said to = le dijo a | fue informado por
+failed at = fracasó en | fue un fracaso de
+wanted = quiso | fue querido por
+thought = pensó | fue pensado por
+asked about = preguntó por | fue preguntado por
+planned = planeó | fue planeado por
+requested = solicitó | fue solicitado por
+ordered = pidió | fue pedido por
+complained about = se quejó de | recibió quejas de
+occurred at = ocurrió en | fue escenario de
+created = creó | fue creado por
+met with = se reunió con | se reunió con
+destroyed = destruyó | fue destruido por
+modified = modificó | fue modificado por
+examined = examinó | fue examinado por
+inspected = inspeccionó | fue inspeccionado por
+evaluated = evaluó | fue evaluado por
+tested = probó | fue probado por
+analyzed = analizó | fue analizado por
+calculated = calculó | fue calculado por
+estimated = estimó | fue estimado por
+predicted = predijo | fue predicho por
+performed = realizó | fue realizado por
+executed = ejecutó | fue ejecutado por
+completed = completó | fue completado por
+succeeded at = tuvo éxito en | fue un éxito de
+confirmed = confirmó | fue confirmado por
+approved = aprobó | fue aprobado por
+denied = negó | fue negado por
+received = recibió | fue recibido por
+sent = envió | fue enviado por
+delivered = entregó | fue entregado por
+communicated = comunicó | fue comunicado por
+informed = informó a | fue informado por
+informed about = informó sobre | fue explicado por
+questioned = cuestionó | fue cuestionado por
+inquired about = indagó sobre | fue indagado por
+participated in = participó en | tuvo como participante a
+attended = asistió a | contó con la asistencia de
+presented = presentó | fue presentado por
+displayed = mostró | fue mostrado por
+demonstrated = demostró | fue demostrado por
+is = es | describe a
+is called = se llama | es el nombre de
+has = tiene | pertenece a
+owns = posee | es propiedad de
+likes = le gusta | gusta a
+dislikes = no le gusta | disgusta a
+prefers = prefiere | es preferido por
+is interested in = le interesa | interesa a
+knows = conoce | es conocido por
+needs = necesita | es necesitado por
+uses = usa | es usado por
+lives in = vive en | es el hogar de
+was born in = nació en | es el lugar de nacimiento de
+works at = trabaja en | emplea a
+works as = trabaja como | es la ocupación de
+studies = estudia | es estudiado por
+speaks = habla | es hablado por
+is married to = está casado con | está casado con
+is friends with = es amigo de | es amigo de
+is related to = está emparentado con | está emparentado con
+
 [system_prompt]
 name = concise_assistant
 ---

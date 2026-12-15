@@ -83,6 +83,10 @@ pub struct AppState {
   pub baseurl: Arc<Mutex<String>>,
   pub model: Arc<Mutex<String>>,
   pub api_key: Arc<Mutex<String>>,
+  /// The live agent's memory extraction model (empty: its own model).
+  pub memory_model: Arc<Mutex<String>>,
+  /// The live agent's `tools` list, so `live_agent_settings` keeps it.
+  pub tools: Arc<Mutex<Vec<String>>>,
   pub system_prompt: Arc<Mutex<String>>,
   pub playback: PlaybackState,
   pub status_line: Arc<Mutex<String>>,
@@ -178,6 +182,9 @@ pub struct AppState {
   pub daemon_mode: AtomicBool,
   /// The Ctrl+S settings popup: closed, or the agent list / form being edited.
   pub settings_ui: Arc<Mutex<crate::settings_ui::SettingsUi>>,
+  /// The `m` memory browser popup: closed, or the list / edit form / delete
+  /// confirmation being shown.
+  pub memory_ui: Arc<Mutex<crate::memory_ui::MemoryUi>>,
   /// `--ptt` as it was given on the command line. It overrides what the file
   /// says, at startup and every time the settings popup reloads it.
   pub ptt_override: Mutex<Option<bool>>,
@@ -194,6 +201,8 @@ impl AppState {
       baseurl: Arc::new(Mutex::new(String::new())),
       model: Arc::new(Mutex::new(String::new())),
       api_key: Arc::new(Mutex::new(String::new())),
+      memory_model: Arc::new(Mutex::new(String::new())),
+      tools: Arc::new(Mutex::new(Vec::new())),
       system_prompt: Arc::new(Mutex::new(String::new())),
       ui: UiState {
         thinking: Arc::new(AtomicBool::new(false)),
@@ -257,6 +266,7 @@ impl AppState {
       tts_read_active: Arc::new(AtomicBool::new(false)),
       daemon_mode: AtomicBool::new(false),
       settings_ui: Arc::new(Mutex::new(crate::settings_ui::SettingsUi::default())),
+      memory_ui: Arc::new(Mutex::new(crate::memory_ui::MemoryUi::default())),
       ptt_override: Mutex::new(None),
     }
   }
@@ -288,6 +298,8 @@ impl AppState {
     *self.baseurl.lock().unwrap() = agent.baseurl.clone();
     *self.model.lock().unwrap() = agent.model.clone();
     *self.api_key.lock().unwrap() = agent.api_key.clone();
+    *self.memory_model.lock().unwrap() = agent.memory_model.clone();
+    *self.tools.lock().unwrap() = agent.tools.clone();
     *self.system_prompt.lock().unwrap() = agent.system_prompt.clone();
     self.ptt.store(agent.ptt, Ordering::Relaxed);
     self.sound_threshold_peak.store(
@@ -324,9 +336,8 @@ impl AppState {
       end_silence_ms: self.end_silence_ms.load(Ordering::Relaxed),
       voice_speed: self.speed.load(Ordering::Relaxed) as f32 / 10.0,
       system_prompt_name: None,
-      // TODO: AppState doesn't track the live agent's tool list yet, so a
-      // Ctrl+S save currently drops it. Needs a `tools` field on AppState.
-      tools: Vec::new(),
+      memory_model: self.memory_model.lock().unwrap().clone(),
+      tools: self.tools.lock().unwrap().clone(),
     }
   }
 
@@ -367,6 +378,9 @@ impl AppState {
     // `save_enabled`/`save_html_enabled` in daemon-mode reset paths).
     crate::playback::clear_wav_tx();
     crate::html_export::reset();
+    // Memories stay (they are long-term), but nothing before this point can
+    // be undone any more.
+    crate::memory::journal::clear();
   }
 }
 
@@ -440,7 +454,8 @@ mod tests {
       end_silence_ms: 900,
       voice_speed: 1.5,
       system_prompt_name: None,
-      tools: Vec::new(),
+      memory_model: "llama3.1:8b".to_string(),
+      tools: vec!["remember".to_string(), "web_fetch".to_string()],
     }
   }
 
