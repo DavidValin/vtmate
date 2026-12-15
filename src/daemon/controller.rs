@@ -104,6 +104,7 @@ macro_rules! key_ctx {
       stop_play_tx: &$c.stop_play_tx,
       interrupt_counter: &$c.state.interrupt_counter,
       tx_cmd: &$c.tx_cmd_conv,
+      tx_utt: Some(&$c.tx_utt),
     }
   };
 }
@@ -456,6 +457,8 @@ impl Controller {
       && !crate::settings_ui::is_open(&self.state)
       // same for the memory browser's edit form
       && !crate::memory_ui::is_open(&self.state)
+      // ...and so is one typed into the compose popup's message or path field
+      && !crate::compose::space_is_text(&self.state)
       && matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat)
     {
       match self.active_ptt {

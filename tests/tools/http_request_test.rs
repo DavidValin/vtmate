@@ -10,6 +10,16 @@ pub trait Tool {
   fn json_schema(&self) -> Result<Value, Box<dyn std::error::Error + Send + Sync>>;
 }
 
+// Stubs for the binary modules the included source calls into.
+mod util {
+  pub fn get_user_home_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME").map(std::path::PathBuf::from)
+  }
+}
+mod log {
+  pub fn log(_level: &str, _msg: &str) {}
+}
+
 #[path = "../../src/tools/http_request.rs"]
 mod http_request;
 

@@ -101,13 +101,31 @@ mod tools {
   }
 }
 
+mod memory {
+  // Mirrors the shape of src/memory/mod.rs; config.rs only needs the types
+  // and a few entries to build its default [memory] / [predicates] sections.
+  pub const DEFAULT_PREDICATES: &[(&str, &str)] = &[
+    ("said", "was said by"),
+    ("lives in", "is home of"),
+    ("likes", "is liked by"),
+  ];
+  pub const DEFAULT_PREDICATES_ES: &[(&str, &str, &str)] = &[
+    ("said", "dijo", "fue dicho por"),
+    ("lives in", "vive en", "es el hogar de"),
+    ("likes", "le gusta", "gusta a"),
+  ];
+  pub fn lang_key(language: &str) -> String {
+    language.trim().to_lowercase().split(['-', '_']).next().unwrap_or("").to_string()
+  }
+}
+
 #[path = "../src/config.rs"]
 mod config;
 
 use config::{
   Args, DaemonSettings, GeneralSettings, load_daemon_settings,
   load_general_settings, load_settings, persist_selected_agent, resolve_agents_path,
-  resolve_settings_path, save_settings, select_agent, split_leading_sections,
+  resolve_settings_path, save_settings, select_agent, select_startup_agent, split_leading_sections,
   try_load_settings, validate_agent,
 };
 
@@ -137,6 +155,15 @@ fn default_args() -> Args {
     agent: None,
     list_voices: false,
     render_quicksheet_pdf: false,
+    get_memories: false,
+    get_memories_by_subject: None,
+    get_memories_by_predicate: None,
+    get_memories_by_object: None,
+    get_memories_by_location: None,
+    get_memories_by_agent: None,
+    export_memories: None,
+    import_memories: None,
+    query_memory: None,
     ptt: None,
     debate: None,
     read_file: None,
@@ -285,6 +312,28 @@ fn select_agent_precedence() {
 }
 
 #[test]
+fn select_startup_agent_ignores_general_selection_under_dash_c() {
+  let path = temp_settings(&format!("{}\n{}", AGENT_A, AGENT_B));
+  let agents = load_settings(&path, &default_args()).unwrap();
+  let general = GeneralSettings { selected_agent: "explainer".to_string() };
+
+  // without -c the persisted selection applies
+  let args = default_args();
+  assert_eq!(select_startup_agent(&agents, &args, &general).unwrap().name, "explainer");
+
+  // with -c it belongs to another agents file: the first agent starts
+  let mut args = default_args();
+  args.config = Some("/tmp/other-agents".to_string());
+  assert_eq!(select_startup_agent(&agents, &args, &general).unwrap().name, "main agent");
+
+  // -a still picks, and still fails when unknown
+  args.agent = Some("explainer".to_string());
+  assert_eq!(select_startup_agent(&agents, &args, &general).unwrap().name, "explainer");
+  args.agent = Some("nobody".to_string());
+  assert!(select_startup_agent(&agents, &args, &general).is_err());
+}
+
+#[test]
 fn persist_selected_agent_inserts_section_on_top_and_keeps_agents() {
   // persist_selected_agent is a plain text rewrite, unconcerned with which
   // file it runs on; the agent text below the [general] it inserts is left
@@ -384,6 +433,15 @@ tools = web_fetch
     agent: Some("main agent".to_string()),
     list_voices: false,
     render_quicksheet_pdf: false,
+    get_memories: false,
+    get_memories_by_subject: None,
+    get_memories_by_predicate: None,
+    get_memories_by_object: None,
+    get_memories_by_location: None,
+    get_memories_by_agent: None,
+    export_memories: None,
+    import_memories: None,
+    query_memory: None,
     ptt: Some(true),
     debate: None,
     read_file: None,
@@ -468,6 +526,15 @@ tools = web_fetch
     agent: Some("Test Agent".to_string()),
     list_voices: false,
     render_quicksheet_pdf: false,
+    get_memories: false,
+    get_memories_by_subject: None,
+    get_memories_by_predicate: None,
+    get_memories_by_object: None,
+    get_memories_by_location: None,
+    get_memories_by_agent: None,
+    export_memories: None,
+    import_memories: None,
+    query_memory: None,
     ptt: None,
     debate: None,
     read_file: None,

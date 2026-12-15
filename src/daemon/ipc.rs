@@ -164,6 +164,9 @@ pub struct StateView {
   /// The memory browser popup while it is open, mirrored the same way.
   #[serde(default)]
   pub memory: Option<crate::memory_ui::MemoryUi>,
+  /// The Enter compose popup while it is open, same idea as `settings`.
+  #[serde(default)]
+  pub compose: Option<crate::compose::ComposeUi>,
 }
 
 impl StateView {
@@ -212,6 +215,10 @@ impl StateView {
       memory: {
         let memory = state.memory_ui.lock().unwrap();
         memory.open.then(|| memory.clone())
+      },
+      compose: {
+        let compose = state.compose_ui.lock().unwrap();
+        compose.open.then(|| compose.clone())
       },
     }
   }
@@ -295,6 +302,7 @@ impl StateView {
     *state.save_modal_folder.lock().unwrap() = self.save_modal_folder.clone();
     *state.settings_ui.lock().unwrap() = self.settings.clone().unwrap_or_default();
     *state.memory_ui.lock().unwrap() = self.memory.clone().unwrap_or_default();
+    *state.compose_ui.lock().unwrap() = self.compose.clone().unwrap_or_default();
   }
 }
 

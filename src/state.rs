@@ -185,6 +185,8 @@ pub struct AppState {
   /// The `m` memory browser popup: closed, or the list / edit form / delete
   /// confirmation being shown.
   pub memory_ui: Arc<Mutex<crate::memory_ui::MemoryUi>>,
+  /// The Enter compose popup: closed, or the message and files being edited.
+  pub compose_ui: Arc<Mutex<crate::compose::ComposeUi>>,
   /// `--ptt` as it was given on the command line. It overrides what the file
   /// says, at startup and every time the settings popup reloads it.
   pub ptt_override: Mutex<Option<bool>>,
@@ -267,6 +269,7 @@ impl AppState {
       daemon_mode: AtomicBool::new(false),
       settings_ui: Arc::new(Mutex::new(crate::settings_ui::SettingsUi::default())),
       memory_ui: Arc::new(Mutex::new(crate::memory_ui::MemoryUi::default())),
+      compose_ui: Arc::new(Mutex::new(crate::compose::ComposeUi::default())),
       ptt_override: Mutex::new(None),
     }
   }
