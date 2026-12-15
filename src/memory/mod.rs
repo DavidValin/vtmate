@@ -46,8 +46,15 @@ pub const RECALL_MAX_DISTANCE: f32 = 0.25;
 /// Neighbours farther than this from the best hit are dropped even under the cap.
 pub const RECALL_RELATIVE_MARGIN: f32 = 0.08;
 /// Two units with the same subject and predicate whose embeddings are this
-/// close (cosine distance) state the same fact in different words.
-pub const NEAR_DUPLICATE_DISTANCE: f32 = 0.1;
+/// close (cosine distance) state the same fact in different words. Tight on
+/// purpose: e5 puts "planned Thailand" and "planned Canary Islands" within
+/// 0.1 of each other, so distance alone cannot tell "the same fact" from
+/// "the same kind of fact". `object_overlap` is the other way in.
+pub const NEAR_DUPLICATE_DISTANCE: f32 = 0.02;
+/// Share of the objects' words (Jaccard) from which two units with the same
+/// subject and predicate are the same fact reworded ("a trip to the Canary
+/// Islands" / "plan a trip to the Canary Islands").
+pub const NEAR_DUPLICATE_OVERLAP: f32 = 0.5;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Predicate {
@@ -241,19 +248,23 @@ impl Memory {
     // Same fact in other words ("plan a trip to the Canary Islands" after
     // "a trip to the Canary Islands", both `user wanted`): a model often
     // stores one piece of information twice in one message. A unit with the
-    // same subject and predicate whose embedding is almost identical is the
-    // same fact; it is refreshed, and the first wording is kept.
+    // same subject and predicate is the same fact when its embedding is all
+    // but identical or its object shares most of its words; it is refreshed
+    // and the first wording is kept. A different object about the same
+    // subject ("planned Thailand" after "planned Canary Islands") is a new
+    // fact, however close the embeddings sit.
     if !self.is_empty() {
       let near = self
         .hnsw
-        .search(&embedding, 5, 64)
+        .search(&embedding, 8, 64)
         .into_iter()
-        .filter(|n| n.distance <= NEAR_DUPLICATE_DISTANCE)
         .filter_map(|n| self.unit(n.d_id as u64).map(|u| (n.d_id as u64, u, n.distance)))
-        .find(|(_, u, _)| {
+        .find(|(_, u, distance)| {
           normalize(&u.subject) == normalize(&unit.subject)
             && normalize(&u.predicate.name) == normalize(&unit.predicate.name)
             && (!per_agent || normalize(&u.agent) == normalize(&unit.agent))
+            && (*distance <= NEAR_DUPLICATE_DISTANCE
+              || object_overlap(&u.object, &unit.object) >= NEAR_DUPLICATE_OVERLAP)
         });
       if let Some((id, existing, distance)) = near {
         crate::log::log(
@@ -1307,6 +1318,25 @@ fn normalize(value: &str) -> String {
   value.trim().to_lowercase()
 }
 
+/// Jaccard overlap of the words (3+ letters, lower-case) of two objects:
+/// 1.0 for the same words, 0.0 for none in common.
+fn object_overlap(a: &str, b: &str) -> f32 {
+  let words = |s: &str| -> HashSet<String> {
+    s.to_lowercase()
+      .split(|c: char| !c.is_alphanumeric())
+      .filter(|w| w.chars().count() >= 3)
+      .map(str::to_string)
+      .collect()
+  };
+  let (a, b) = (words(a), words(b));
+  if a.is_empty() && b.is_empty() {
+    return 1.0;
+  }
+  let shared = a.intersection(&b).count() as f32;
+  let total = a.union(&b).count() as f32;
+  if total == 0.0 { 0.0 } else { shared / total }
+}
+
 /// `lower(value) 0x00`: the prefix shared by every index key of one value.
 fn index_prefix(value: &str) -> Vec<u8> {
   let mut key = normalize(value).into_bytes();
@@ -1415,6 +1445,29 @@ mod tests {
         .store(unit("Ana", "likes", "coffee", None), normalized([0.02, 0.999, 0.0]))
         .unwrap();
       assert!(matches!(other_predicate, Stored::New(_)));
+      // Same subject and predicate but another object, embeddings merely close
+      // (distance ~0.09): a new fact, not a refresh.
+      let other_object = m
+        .store(unit("Ana", "wanted", "tea", None), normalized([0.4, 0.9, 0.0]))
+        .unwrap();
+      assert!(matches!(other_object, Stored::New(_)), "{other_object:?}");
+      // Reworded object with most words in common: a refresh even when the
+      // embeddings differ.
+      let reworded_far = m
+        .store(unit("Ana", "wanted", "a cup of hot coffee please", None), normalized([0.5, 0.5, 0.7]))
+        .unwrap();
+      assert!(matches!(reworded_far, Stored::New(_)), "only one word of five shared: new");
+      let reworded_close = m
+        .store(unit("Ana", "wanted", "the coffee", None), normalized([0.5, 0.5, 0.7]))
+        .unwrap();
+      assert!(matches!(reworded_close, Stored::Refreshed { .. }), "'coffee' is all the words: refresh");
+      let cleanup: Vec<u64> = m
+        .find("ana", Some("wanted"), None)
+        .into_iter()
+        .filter(|(_, u)| u.object != "coffee")
+        .map(|(id, _)| id)
+        .collect();
+      m.remove_many(&cleanup).unwrap();
       let ids: Vec<u64> = m.find("ana", Some("likes"), None).into_iter().map(|(id, _)| id).collect();
       m.remove_many(&ids).unwrap();
 

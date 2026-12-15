@@ -244,7 +244,9 @@ pub fn messages(history_tail: &[ChatMessage], language: &str) -> Option<Vec<Chat
      \n\
      An event the user mentions (an interview, a meeting, an appointment, a trip, a deadline) \
      is stored as the event, under \"planned\" or \"has\", with what it is for and when it is \
-     inside the object, and with the timestamp argument set when the user gives a time. Never turn a \
+     inside the object, and with the timestamp argument set when the user gives a time. For a \
+     wish or plan the object is the thing wished or planned in full, place included: the whole \
+     \"a trip to <place>\", never just the place name. Never turn a \
      future, hoped-for or hypothetical thing into a present fact: an interview for a role \
      does not mean the user has the role; wanting to visit a place does not mean they live \
      there. State predicates (\"is\", \"has\", \"lives in\", \"works at\") are only for what is \
