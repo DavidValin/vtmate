@@ -68,6 +68,14 @@ impl Tool for StoreMemoryTool {
     )?;
     let object = object.as_str();
 
+    // Questions and requests are not facts, however they were sliced up.
+    if let Some(reason) = crate::memory::reject_non_fact(subject, object) {
+      return Err(format!(
+        "Not stored: {reason}. Only store facts the user states about themselves or their world; \
+         a question, request or greeting gets no store_memory call."
+      ).into());
+    }
+
     // Never refuse a fact for its predicate: an unknown one is mapped to the
     // closest configured predicate (in the turn's language), and the reply says so.
     let language = crate::memory::journal::current_language().unwrap_or_default();

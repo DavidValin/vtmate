@@ -78,6 +78,42 @@ pub fn spawn(
       let Some(messages) = messages(&history_tail, &language) else {
         return;
       };
+      // Pre-check: a plain yes/no question the model answers far more reliably
+      // than it exercises restraint during extraction. "no" means no tool call.
+      if crate::memory::settings().precheck {
+        let Some(check) = precheck_messages(&history_tail) else {
+          return;
+        };
+        let mut answer = String::new();
+        let mut collect = |piece: &str| answer.push_str(piece);
+        if let Err(e) = crate::llm::llama_server_stream_response_into(
+          &check,
+          &target,
+          interrupt_counter.clone(),
+          my_interrupt,
+          &mut collect,
+          false,
+          &[],
+          None,
+          None,
+          false,
+        )
+        .await
+        {
+          crate::log::log(
+            "warning",
+            &format!("memory: fact pre-check failed, not extracting from this message: {e}"),
+          );
+          return;
+        }
+        if !answer_is_yes(&answer) {
+          crate::log::log(
+            "debug",
+            &format!("memory: pre-check found no fact to remember ({})", answer.trim()),
+          );
+          return;
+        }
+      }
       let mut on_piece = |_: &str| {};
       let mut on_tool_call = |tc: &serde_json::Value| {
         let call = crate::conversation::normalize_tool_call(tc, 1, 0);
@@ -144,16 +180,33 @@ pub fn messages(history_tail: &[ChatMessage], language: &str) -> Option<Vec<Chat
   let instruction = format!(
     "You maintain the assistant's long-term memory about the user. You will receive the user's \
      recent messages (the assistant's replies are left out: only what the user said counts, \
-     never store anything the assistant said or that is not in these messages). Extract the \
-     facts worth remembering from the LAST message only; use the earlier ones just to resolve \
-     references (names, places, \"it\", \"there\", \"yes, do that\"). Store each fact with the \
-     store_memory tool, writing subject \
-     and object in {}. The predicate MUST be exactly one of these, and nothing else: {}. \
-     Pick the closest one; for a plain fact about someone use a state predicate such as \
-     \"is\", \"has\", \"likes\", \"lives in\" or \"works at\". If the user says a previously \
-     known fact is wrong, outdated or should be forgotten, call forget_memory with its subject \
-     (and predicate and object when known). Only call a tool when there is something concrete \
-     to store or forget; do not answer in prose.",
+     never store anything the assistant said or that is not in these messages). Look at the \
+     LAST message only; use the earlier ones just to resolve references (names, places, \
+     \"it\", \"there\", \"yes, do that\").\n\
+     \n\
+     A memory is a FACT the user states about themselves, about people and things in their \
+     life, or about what they did, want or decided. Store nothing else. In particular, do NOT \
+     store: questions the user asks (\"do you know the Canary Islands?\", \"what is the \
+     capital of Peru?\"), requests and commands (\"tell me a joke\", \"translate this\"), \
+     greetings, small talk, opinions about the assistant, or anything the user merely asks \
+     about or mentions in passing. A message with no fact gets no tool call at all: then do \
+     nothing and reply with nothing.\n\
+     \n\
+     Each fact is subject / predicate / object. The subject is the person or thing the fact is \
+     about: the user themselves when they talk about themselves (their name if they have said \
+     it, otherwise the word \"user\"), never a verb or a piece of the sentence. The object is \
+     the value of the fact and is never empty. Write subject and object in {}. The predicate \
+     MUST be exactly one of these, and nothing else: {}. For a plain fact about someone use a \
+     state predicate such as \"is\", \"has\", \"likes\", \"lives in\" or \"works at\".\n\
+     \n\
+     Examples. \"I moved to Madrid last year\" -> store_memory(subject \"user\", predicate \
+     \"lives in\", object \"Madrid\"). \"My sister Ana is a nurse\" -> store_memory(\"Ana\", \
+     \"works as\", \"nurse\"). \"Do you know the Canary Islands?\" -> no tool call. \"Can you \
+     recommend a book?\" -> no tool call.\n\
+     \n\
+     If the user says a previously known fact is wrong, outdated or should be forgotten, call \
+     forget_memory with its subject (and predicate and object when known). Do not answer in \
+     prose.",
     language_name(language),
     crate::memory::predicate_names_for(language).join(", ")
   );
@@ -169,6 +222,56 @@ pub fn messages(history_tail: &[ChatMessage], language: &str) -> Option<Vec<Chat
       ..Default::default()
     },
   ])
+}
+
+/// The pre-check request: the same user transcript with a one-word question,
+/// no tools. `None` when there is no user message.
+pub fn precheck_messages(history_tail: &[ChatMessage]) -> Option<Vec<ChatMessage>> {
+  let spoken: Vec<&ChatMessage> = history_tail
+    .iter()
+    .filter(|m| m.role == "user" && !m.content.trim().is_empty())
+    .collect();
+  let last = spoken.last()?;
+  let mut transcript = String::new();
+  for m in &spoken[..spoken.len() - 1] {
+    transcript.push_str("earlier: ");
+    transcript.push_str(m.content.trim());
+    transcript.push('\n');
+  }
+  transcript.push_str("LAST: ");
+  transcript.push_str(last.content.trim());
+  transcript.push('\n');
+  Some(vec![
+    ChatMessage {
+      role: "system".to_string(),
+      content: "You are the filter in front of an assistant's long-term memory. You will see the \
+                user's recent messages; only the one marked LAST matters, the others are context. \
+                Does the LAST message state a fact worth remembering about the user, about the \
+                people and things in their life, or about what they did, want or decided? \
+                Questions, requests, commands, greetings, small talk, opinions about the assistant \
+                and things merely asked about are NOT facts. Reply with exactly one word, in \
+                English: yes or no."
+        .to_string(),
+      ..Default::default()
+    },
+    ChatMessage {
+      role: "user".to_string(),
+      content: transcript,
+      ..Default::default()
+    },
+  ])
+}
+
+/// Whether a pre-check reply means "yes" (first word, a few languages, any
+/// punctuation or casing; anything else counts as no).
+pub fn answer_is_yes(answer: &str) -> bool {
+  let first: String = answer
+    .trim()
+    .to_lowercase()
+    .chars()
+    .take_while(|c| c.is_alphabetic())
+    .collect();
+  matches!(first.as_str(), "yes" | "sí" | "si" | "oui" | "ja" | "sim" | "да")
 }
 
 /// English name of an agent `language` code, for prompts; the code itself when unknown.
@@ -242,6 +345,31 @@ mod tests {
       "The user's messages, oldest first:\nuser: I moved to Madrid\nuser: Great, my sister lives there too\n"
     );
     assert!(!messages[1].content.contains("Prado"), "assistant replies never reach the extractor");
+  }
+
+  #[test]
+  fn precheck_marks_the_last_message_and_parses_answers() {
+    let tail = vec![
+      msg("user", "I moved to Madrid"),
+      msg("assistant", "Nice!"),
+      msg("user", "Do you know the Canary Islands?"),
+    ];
+    let check = precheck_messages(&tail).unwrap();
+    assert_eq!(check.len(), 2);
+    assert!(check[0].content.contains("exactly one word"));
+    assert_eq!(
+      check[1].content,
+      "earlier: I moved to Madrid\nLAST: Do you know the Canary Islands?\n"
+    );
+    assert!(!check[1].content.contains("Nice"));
+    assert!(precheck_messages(&[msg("assistant", "x")]).is_none());
+
+    for yes in ["yes", "Yes.", "YES, it does", " sí", "Si", "oui"] {
+      assert!(answer_is_yes(yes), "{yes}");
+    }
+    for no in ["no", "No.", "Nope", "", "The message is a question", "yesterday"] {
+      assert!(!answer_is_yes(no), "{no}");
+    }
   }
 
   #[test]

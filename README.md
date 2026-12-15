@@ -575,6 +575,7 @@ Settings, in `~/.vtmate/settings`:
 enabled = true        # store after each reply, recall before the next one
 recall_max = 3        # memories injected into the system prompt per turn
 scope = global        # global | agent, see below
+precheck = true       # yes/no "is there a fact here?" question before extracting, see below
 
 [predicates]
 # predicate = inverse. The model may only use these predicates when it stores
@@ -597,6 +598,8 @@ said = dijo | fue dicho por
 ```
 
 An agent whose `language` is `es` then stores facts with the Spanish names, sees them in its tool's list of allowed predicates, and gets its recalled memories worded in Spanish ("David vive en Madrid"), while the memory itself stays shared with every other agent because the stored predicate is the canonical one. A table can be partial: predicates it does not list keep their English wording. Spanish ships by default; add a table for any other language the same way. An agent whose language has no table uses the English names, with one warning in the log. The language code is the agent's `language` setting reduced to its base (`es-ES` counts as `es`).
+
+**Pre-check.** Small models are poor at holding back: given tools, they turn "do you know the Canary Islands?" into a memory. With `precheck = true` (the default) vtmate first asks the model a one-word question with no tools, whether the message states a fact worth remembering, and only runs the extraction on a yes. That is one extra short call per message; set `precheck = false` to skip it with a model that already shows restraint. Independently of this, a stored fact must still have a subject and object that look like a person, thing or value: questions, requests and whole sentences are refused.
 
 **Scope.** There is one memory store for all your agents, and every memory is tagged with the agent whose turn stored it. `scope` decides what an agent gets to see:
 

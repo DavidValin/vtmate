@@ -18,6 +18,10 @@ recall_max = 3
 # forgets what was stored during its own turns). Every memory is tagged
 # with the agent that stored it either way, so this can be changed later.
 scope = global
+# Before extracting, ask the model a one-word yes/no question: does the
+# message state a fact worth remembering? Questions, requests and small
+# talk then never reach the memory. One extra short call per turn.
+precheck = true
 
 [predicates]
 # predicate = inverse. The LLM may only use these predicates when it stores

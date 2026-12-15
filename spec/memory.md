@@ -58,7 +58,10 @@ fact; each message cut at 1500 characters) with the `store_memory` and
 `forget_memory` tools. It is told to extract facts from the last message only,
 to use the earlier ones to resolve references, to
 write subject and object in the agent's `language`. Each `store_memory` call
-becomes a unit through `memory::remember_unit` (embed, then store). The call is
+becomes a unit through `memory::remember_unit` (embed, then store), after
+`memory::reject_non_fact` has turned away subjects or objects that are
+questions, requests or whole sentences ("do you know" / "canary islands"),
+which small models produce when a message holds no fact. The call is
 skipped when the model is not known to accept tools
 (`llm::model_supports_tools`), and it is cancelled, like the spoken reply, when
 the user speaks again.
@@ -69,6 +72,12 @@ memories to the system prompt as a "What you remember from earlier
 conversations" list, one plain-text line per unit
 (`David said hello (in Madrid, 2026-09-17 11:50)`). The `remember` tool gives
 the model the same recall on demand (up to 5).
+
+Pre-check (`[memory] precheck`, default on): before the tool call, the same
+transcript goes to the model once more with no tools and the question "does
+the LAST message state a fact worth remembering?"; only a reply starting with
+yes (`answer_is_yes`, a few languages) leads to extraction. A failed
+pre-check skips the message.
 
 Modes: extraction starts when the user message is recorded, in conversation
 and debate mode alike, and runs alongside the reply; its "Memory saved" notice
@@ -127,6 +136,7 @@ Two sections of `~/.vtmate/settings` (defaults written into a fresh file by
 enabled = true        # store after each reply, recall before the next one
 recall_max = 3        # memories injected into the system prompt per turn
 scope = global        # global | agent
+precheck = true       # yes/no fact question before extracting
 
 [predicates]
 said = was said by    # predicate = inverse, one per line

@@ -636,6 +636,10 @@ pub struct MemorySettings {
   pub recall_max: usize,
   /// Whose memories a turn sees; units are tagged with their agent either way.
   pub scope: MemoryScope,
+  /// Ask the model a yes/no "is there a fact here?" question before running
+  /// the extraction with tools. One extra short call per turn; much better
+  /// restraint from small models.
+  pub precheck: bool,
   /// `(predicate, inverse)` pairs the LLM may store memories with, in file
   /// order. The inverse phrases the same fact from the object's side. This is
   /// the canonical (English) wording, the one the store writes.
@@ -653,6 +657,7 @@ impl Default for MemorySettings {
       enabled: true,
       recall_max: 3,
       scope: MemoryScope::Global,
+      precheck: true,
       predicates: crate::memory::DEFAULT_PREDICATES
         .iter()
         .map(|(p, i)| (p.to_string(), i.to_string()))
@@ -699,6 +704,14 @@ pub fn parse_memory_settings(text: &str) -> Result<MemorySettings, Error> {
             ))
           })?
         }
+        "precheck" => {
+          m.precheck = parse_bool(value).ok_or_else(|| {
+            Error::msg(format!(
+              "[memory] precheck must be true or false, got '{}'",
+              value.trim()
+            ))
+          })?
+        }
         "scope" => {
           m.scope = match value.trim().to_ascii_lowercase().as_str() {
             "global" => MemoryScope::Global,
@@ -713,7 +726,7 @@ pub fn parse_memory_settings(text: &str) -> Result<MemorySettings, Error> {
         }
         other => {
           return Err(Error::msg(format!(
-            "[memory] unknown setting '{}' (known: enabled, recall_max, scope)",
+            "[memory] unknown setting '{}' (known: enabled, recall_max, scope, precheck)",
             other
           )));
         }
@@ -826,6 +839,10 @@ pub fn default_memory_sections() -> String {
      # forgets what was stored during its own turns). Every memory is tagged\n\
      # with the agent that stored it either way, so this can be changed later.\n\
      scope = global\n\
+     # Before extracting, ask the model a one-word yes/no question: does the\n\
+     # message state a fact worth remembering? Questions, requests and small\n\
+     # talk then never reach the memory. One extra short call per turn.\n\
+     precheck = true\n\
      \n\
      [predicates]\n\
      # predicate = inverse. The LLM may only use these predicates when it stores\n\
@@ -2677,11 +2694,12 @@ mod memory_settings_tests {
 
   #[test]
   fn parses_memory_and_predicates() {
-    let text = "[memory]\nenabled = no\nrecall_max = 5\nscope = Agent\n\n[predicates]\n# comment\nSaid = was said BY\nlives in = is home of\nis =\n";
+    let text = "[memory]\nenabled = no\nrecall_max = 5\nscope = Agent\nprecheck = off\n\n[predicates]\n# comment\nSaid = was said BY\nlives in = is home of\nis =\n";
     let m = parse_memory_settings(text).unwrap();
     assert!(!m.enabled);
     assert_eq!(m.recall_max, 5);
     assert_eq!(m.scope, MemoryScope::Agent);
+    assert!(!m.precheck);
     assert_eq!(
       m.predicates,
       vec![
@@ -2700,6 +2718,7 @@ mod memory_settings_tests {
     assert!(parse_memory_settings("[memory]\nrecall_max = many\n").is_err());
     assert!(parse_memory_settings("[memory]\nrecal_max = 2\n").is_err());
     assert!(parse_memory_settings("[memory]\nscope = mine\n").is_err());
+    assert!(parse_memory_settings("[memory]\nprecheck = sometimes\n").is_err());
     assert!(parse_memory_settings("[predicates]\nsaid = a\nsaid = b\n").is_err());
     assert!(parse_memory_settings("[predicates]\n= inverse only\n").is_err());
     assert!(parse_memory_settings("[predicates]\n# nothing\n").is_err());

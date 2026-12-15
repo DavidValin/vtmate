@@ -972,6 +972,53 @@ pub fn resolve_predicate(
   Ok((p, Some(wanted)))
 }
 
+/// Why `subject` / `object` cannot be a fact, if they cannot: a question or a
+/// request got turned into a triple ("do you know" / "canary islands"), a
+/// question mark survived, or a part is a whole sentence rather than a name
+/// or value. `None` when the pair looks like a fact. A guard against models
+/// that call the tool on every message; the extraction instruction says the
+/// same in words.
+pub fn reject_non_fact(subject: &str, object: &str) -> Option<String> {
+  // Unmistakable question / request / filler openers only. Plain verbs ("is",
+  // "has", "es", "está") and words that double as conjunctions ("como",
+  // "cuando", "que") stay out: a model that writes "es enfermera" as the
+  // object misplaced the verb, but the fact is still there.
+  const OPENERS: &[&str] = &[
+    // English
+    "do you", "did you", "can you", "could you", "would you", "will you", "are you", "is it",
+    "is there", "are there", "have you", "what", "where", "when", "who", "whom", "whose",
+    "which", "why", "how", "tell me", "give me", "show me", "let's", "please", "hello", "hi",
+    "hey", "thanks", "thank you", "ok", "okay", "yes", "no",
+    // Spanish
+    "sabes", "conoces", "puedes", "podrías", "quieres", "qué", "dónde", "cuándo", "quién",
+    "cuál", "cómo", "por qué", "dime", "dame", "cuéntame", "muéstrame", "hola", "gracias",
+    "vale", "sí",
+  ];
+  for (field, text) in [("subject", subject), ("object", object)] {
+    let t = text.trim();
+    let lower = t.to_lowercase();
+    if t.contains('?') || t.contains('¿') {
+      return Some(format!("the {field} '{t}' is a question, not a fact"));
+    }
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    let starts_with = |opener: &str| {
+      let n = opener.split_whitespace().count();
+      words.len() >= n && words[..n].join(" ") == opener
+    };
+    // A one-word subject/object that is itself an opener ("yes", "no",
+    // "hola") is noise; a longer phrase starting with one is a sentence.
+    if OPENERS.iter().any(|o| starts_with(o)) && (words.len() > 1 || words.len() == 1 && OPENERS.contains(&lower.as_str())) {
+      return Some(format!(
+        "the {field} '{t}' reads like a question or a request, not like a person, thing or value"
+      ));
+    }
+    if words.len() > 12 {
+      return Some(format!("the {field} is a whole sentence, not a name or value: '{t}'"));
+    }
+  }
+  None
+}
+
 /// Lower-case, single-spaced, without the punctuation and leading "to" models
 /// sometimes add ("Lives_In", "lives in:", "to live in").
 fn normalize_predicate_name(name: &str) -> String {
@@ -1387,5 +1434,42 @@ mod tests {
     assert_eq!(id_from_index_key(&key), Some(42));
     assert_eq!(embedding_from_bytes(&embedding_bytes(&[1.5, -2.0])), vec![1.5, -2.0]);
     assert_eq!(be_u64(&7u64.to_be_bytes()), 7);
+  }
+}
+
+#[cfg(test)]
+mod fact_guard_tests {
+  use super::reject_non_fact;
+
+  #[test]
+  fn questions_and_requests_are_rejected() {
+    for (s, o) in [
+      ("do you know", "canary islands"),
+      ("Do you know the Canary Islands", "yes"),
+      ("David", "where is Madrid?"),
+      ("¿Conoces", "las Canarias"),
+      ("tell me", "a joke"),
+      ("hola", "hola"),
+      ("Dime", "la capital de Perú"),
+      ("the user", "I would like to know whether you can recommend me a good book about the history of Rome please"),
+    ] {
+      assert!(reject_non_fact(s, o).is_some(), "{s} / {o}");
+    }
+  }
+
+  #[test]
+  fn facts_pass() {
+    for (s, o) in [
+      ("David", "Madrid"),
+      ("user", "coffee"),
+      ("Ana", "nurse"),
+      ("David's dog", "Rex"),
+      ("Whoville", "small"),          // starts with "who" but is one word
+      ("Esteban", "30"),
+      ("the project", "done by Friday"),
+      ("Hay", "a horse food"),        // plain verbs and common words are not openers
+    ] {
+      assert!(reject_non_fact(s, o).is_none(), "{s} / {o}: {:?}", reject_non_fact(s, o));
+    }
   }
 }
