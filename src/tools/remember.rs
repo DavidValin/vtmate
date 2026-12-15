@@ -44,7 +44,8 @@ impl Tool for RememberTool {
       return Ok("No stored memories are relevant to this query.".to_string());
     }
     let units: Vec<_> = recalled.into_iter().map(|r| r.unit).collect();
-    Ok(Memory::build_context_from_units(&units))
+    let language = crate::memory::journal::current_language().unwrap_or_default();
+    Ok(Memory::build_context_in(&units, &language))
   }
 
   fn json_schema(&self) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {

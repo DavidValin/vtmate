@@ -92,7 +92,7 @@ pub fn import(text: &str, default_agent: Option<&str>) -> ImportReport {
         continue;
       }
     };
-    let (predicate, mapped_from) = match super::resolve_predicate(&parsed.predicate) {
+    let (predicate, mapped_from) = match super::resolve_predicate(&parsed.predicate, "") {
       Ok(p) => p,
       Err(e) => {
         report.skipped.push((line_no, format!("predicate '{}': {e:#}", parsed.predicate)));

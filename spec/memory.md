@@ -200,3 +200,24 @@ duplicates refreshed. `ImportReport` carries stored / refreshed counts, the
 predicate mappings and the skipped lines with reasons; the CLI exits 2 when
 anything was skipped. Imports run outside a turn scope, so they are not part
 of Undo.
+
+## 12. Predicates per language
+
+`[predicates]` is canonical (English) and is what units store. `[predicates-
+<lang>]` sections (`config::MemorySettings::translations`, keyed by
+`memory::lang_key`, the lower-case base of the agent's `language`) hold
+`canonical = name | inverse` lines; `DEFAULT_PREDICATES_ES` ships Spanish, and
+a settings file that lists its own tables replaces the defaults. Lines naming
+a predicate that is not in `[predicates]`, duplicates, or an empty wording are
+settings errors.
+
+The turn's language travels on the journal `TurnScope` (`current_language`).
+`localized_predicates(lang)` is the per-language view (canonical wording for
+untranslated entries; one warning per language without a table);
+`predicate_names_for` feeds the tool enums and the extraction instruction;
+`build_context_in` words recall text, the `remember` output and the
+`forget_memory` reply; `canonical_from_any` maps a name or inverse written in
+any language back to the canonical predicate (exact), and `resolve_predicate`
+falls back to the closest name in the agent's language by embedding
+(cached per language). Import resolves against the canonical names; the
+CLI prints canonical names.

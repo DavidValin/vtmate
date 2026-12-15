@@ -10,7 +10,7 @@ use cpal::Device;
 use cpal::traits::DeviceTrait;
 use serde::{Deserialize, Serialize};
 use serde_ini::from_str;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, create_dir_all, read_to_string};
 use std::io::Write;
 use std::panic;
@@ -339,6 +339,8 @@ pub struct LeadingSections {
   pub memory: Option<String>,
   /// `[predicates]`: `predicate = inverse` lines the LLM may store memories with.
   pub predicates: Option<String>,
+  /// `[predicates-<lang>]` blocks: `(language code, body)` in file order.
+  pub predicate_translations: Vec<(String, String)>,
   pub rest: String,
   /// Bodies of the `[system_prompt]` blocks, keyed by their `name`. Agents
   /// pull them in with `system_prompt = @<name>`.
@@ -369,6 +371,8 @@ pub fn split_leading_sections(text: &str) -> LeadingSections {
     Daemon,
     Memory,
     Predicates,
+    /// Inside a [predicates-<lang>] block, by its index in `predicate_translations`.
+    Translation(usize),
     /// Inside a [system_prompt], before its opening fence.
     PromptKeys,
     /// Inside the fenced body of a [system_prompt].
@@ -443,6 +447,13 @@ pub fn split_leading_sections(text: &str) -> LeadingSections {
           out.rest.push_str(&line[body_len..]); // keep the original line ending
           Cur::Rest
         }
+        header if header.starts_with("[predicates-") => {
+          let lang = header["[predicates-".len()..header.len() - 1]
+            .trim()
+            .to_string();
+          out.predicate_translations.push((lang, String::new()));
+          Cur::Translation(out.predicate_translations.len() - 1)
+        }
         _ => {
           out.unknown.push(t.to_string());
           out.rest.push_str(line);
@@ -457,6 +468,7 @@ pub fn split_leading_sections(text: &str) -> LeadingSections {
       Cur::Daemon => out.daemon.as_mut().unwrap().push_str(line),
       Cur::Memory => out.memory.as_mut().unwrap().push_str(line),
       Cur::Predicates => out.predicates.as_mut().unwrap().push_str(line),
+      Cur::Translation(i) => out.predicate_translations[i].1.push_str(line),
       Cur::PromptKeys => {
         if let Some(v) = prompt_key_value(line, "name") {
           prompt_name = Some(v);
@@ -625,8 +637,14 @@ pub struct MemorySettings {
   /// Whose memories a turn sees; units are tagged with their agent either way.
   pub scope: MemoryScope,
   /// `(predicate, inverse)` pairs the LLM may store memories with, in file
-  /// order. The inverse phrases the same fact from the object's side.
+  /// order. The inverse phrases the same fact from the object's side. This is
+  /// the canonical (English) wording, the one the store writes.
   pub predicates: Vec<(String, String)>,
+  /// `[predicates-<lang>]` tables by language code: `(canonical, name,
+  /// inverse)` entries giving that language's wording of a predicate. An
+  /// agent in that language stores and recalls with these names; predicates
+  /// without an entry keep the canonical wording.
+  pub translations: BTreeMap<String, Vec<(String, String, String)>>,
 }
 
 impl Default for MemorySettings {
@@ -639,6 +657,13 @@ impl Default for MemorySettings {
         .iter()
         .map(|(p, i)| (p.to_string(), i.to_string()))
         .collect(),
+      translations: BTreeMap::from([(
+        "es".to_string(),
+        crate::memory::DEFAULT_PREDICATES_ES
+          .iter()
+          .map(|(c, n, i)| (c.to_string(), n.to_string(), i.to_string()))
+          .collect(),
+      )]),
     }
   }
 }
@@ -724,6 +749,57 @@ pub fn parse_memory_settings(text: &str) -> Result<MemorySettings, Error> {
     }
     m.predicates = predicates;
   }
+  if !sections.predicate_translations.is_empty() {
+    // Tables in the file replace the defaults wholesale: a file that lists
+    // its own languages does not silently keep the built-in Spanish one.
+    m.translations = BTreeMap::new();
+  }
+  for (lang, block) in &sections.predicate_translations {
+    let key = crate::memory::lang_key(lang);
+    if key.is_empty() {
+      return Err(Error::msg(
+        "[predicates-] needs a language code, e.g. [predicates-es]",
+      ));
+    }
+    if m.translations.contains_key(&key) {
+      return Err(Error::msg(format!(
+        "[predicates-{key}] appears twice in the settings file"
+      )));
+    }
+    let mut table: Vec<(String, String, String)> = Vec::new();
+    for line in clean_ini_block(block).lines() {
+      let Some((canonical, rest)) = line.split_once('=') else {
+        continue;
+      };
+      let canonical = canonical.trim().to_lowercase();
+      let (name, inverse) = match rest.split_once('|') {
+        Some((n, i)) => (n.trim().to_lowercase(), i.trim().to_lowercase()),
+        None => (rest.trim().to_lowercase(), String::new()),
+      };
+      if !m.predicates.iter().any(|(p, _)| *p == canonical) {
+        return Err(Error::msg(format!(
+          "[predicates-{key}] translates '{canonical}', which is not in [predicates]"
+        )));
+      }
+      if name.is_empty() {
+        return Err(Error::msg(format!(
+          "[predicates-{key}] gives no wording for '{canonical}' (expected `{canonical} = name | inverse`)"
+        )));
+      }
+      if table.iter().any(|(c, _, _)| *c == canonical) {
+        return Err(Error::msg(format!(
+          "[predicates-{key}] translates '{canonical}' twice"
+        )));
+      }
+      table.push((canonical, name, inverse));
+    }
+    if table.is_empty() {
+      return Err(Error::msg(format!(
+        "[predicates-{key}] is empty: list `canonical = name | inverse` lines, or remove the section"
+      )));
+    }
+    m.translations.insert(key, table);
+  }
   Ok(m)
 }
 
@@ -760,6 +836,22 @@ pub fn default_memory_sections() -> String {
   for (predicate, inverse) in crate::memory::DEFAULT_PREDICATES {
     out.push_str(predicate);
     out.push_str(" = ");
+    out.push_str(inverse);
+    out.push('\n');
+  }
+  out.push_str(
+    "\n\
+     [predicates-es]\n\
+     # Spanish wording of the predicates above: canonical = name | inverse. An agent\n\
+     # with language = es stores and recalls with these; predicates missing here\n\
+     # keep their English wording. Add a [predicates-<lang>] table for any other\n\
+     # language the same way.\n",
+  );
+  for (canonical, name, inverse) in crate::memory::DEFAULT_PREDICATES_ES {
+    out.push_str(canonical);
+    out.push_str(" = ");
+    out.push_str(name);
+    out.push_str(" | ");
     out.push_str(inverse);
     out.push('\n');
   }
@@ -2617,5 +2709,45 @@ mod memory_settings_tests {
   fn default_sections_round_trip() {
     let m = parse_memory_settings(&default_memory_sections()).unwrap();
     assert_eq!(m, MemorySettings::default());
+    assert_eq!(m.translations["es"].len(), crate::memory::DEFAULT_PREDICATES.len());
+  }
+
+  #[test]
+  fn repo_settings_template_matches_defaults() {
+    // The template shipped in the repo must carry the same tables the code does.
+    let m = parse_memory_settings(include_str!("../settings")).unwrap();
+    assert_eq!(m, MemorySettings::default());
+  }
+
+  #[test]
+  fn translation_tables() {
+    let text = "[predicates]\nsaid = was said by\nlives in = is home of\n\n[predicates-ES]\nlives in = vive en | es el hogar de\nsaid = dijo\n\n[predicates-fr]\n# partial table\nlives in = habite à | est le foyer de\n";
+    let m = parse_memory_settings(text).unwrap();
+    assert_eq!(m.translations.len(), 2, "file tables replace the built-in Spanish one");
+    assert_eq!(
+      m.translations["es"],
+      vec![
+        ("lives in".to_string(), "vive en".to_string(), "es el hogar de".to_string()),
+        ("said".to_string(), "dijo".to_string(), String::new()),
+      ]
+    );
+    assert_eq!(m.translations["fr"].len(), 1);
+    assert!(split_leading_sections(text).unknown.is_empty());
+
+    // Without tables of its own, a file keeps the default Spanish one.
+    let m = parse_memory_settings("[memory]\nrecall_max = 2\n").unwrap();
+    assert!(m.translations.contains_key("es"));
+
+    let bad = [
+      "[predicates-es]\nflies to = vuela a\n",            // not a configured predicate
+      "[predicates-es]\nsaid =\n",                        // no wording
+      "[predicates-es]\nsaid = dijo\nsaid = dice\n",      // twice
+      "[predicates-es]\n# nothing\n",                     // empty
+      "[predicates-es]\nsaid = dijo\n[predicates-es]\nmade = hizo\n", // section twice
+      "[predicates-]\nsaid = dijo\n",                     // no language
+    ];
+    for text in bad {
+      assert!(parse_memory_settings(text).is_err(), "{text}");
+    }
   }
 }

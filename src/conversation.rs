@@ -591,7 +591,8 @@ pub fn conversation_thread(
           system_prompt
         } else {
           let agent = state.agent_name.lock().unwrap().clone();
-          crate::memory::augment_system_prompt(system_prompt, &user_text, &agent)
+          let language = state.language.lock().unwrap().clone();
+          crate::memory::augment_system_prompt(system_prompt, &user_text, &agent, &language)
         };
         let hist = conversation_history.lock().unwrap();
         let mut messages = Vec::new();
@@ -1266,7 +1267,7 @@ fn react_loop_inner(
   let system_prompt = if state.debate_enabled.load(Ordering::SeqCst) {
     system_prompt
   } else {
-    crate::memory::augment_system_prompt(system_prompt, &user_msg, &settings.name)
+    crate::memory::augment_system_prompt(system_prompt, &user_msg, &settings.name, &settings.language)
   };
 
   let assistant_name = settings.name.clone();
@@ -1374,6 +1375,16 @@ fn react_loop_inner(
       "debug",
       &format!("react_loop: starting iteration {}", react_loop_count),
     );
+    // Memory changes made by this iteration's tool calls belong to this turn's
+    // user message (for Undo); the scope also tells the memory tools which
+    // agent and language they serve, so their schemas list the right predicates.
+    let user_idx = conversation_history
+      .lock()
+      .unwrap()
+      .iter()
+      .rposition(|m| m.role == "user");
+    let _turn_scope =
+      user_idx.map(|idx| crate::memory::journal::begin(idx, &settings.name, &settings.language));
     let speaker_arc = Arc::new(Mutex::new(PhraseSpeaker::new()));
     let reply_accum = Arc::new(Mutex::new(String::new()));
     // Separate accumulator for reasoning tokens (Gemma 4, DeepSeek, etc.)
@@ -1577,13 +1588,6 @@ fn react_loop_inner(
     );
 
     // Execute tool calls; each result goes back as a `tool` message tied to its call id.
-    // Memory changes they make belong to this turn's user message, for Undo.
-    let user_idx = conversation_history
-      .lock()
-      .unwrap()
-      .iter()
-      .rposition(|m| m.role == "user");
-    let _turn_scope = user_idx.map(|idx| crate::memory::journal::begin(idx, &settings.name));
     for call in &calls {
       if interrupt_counter.load(Ordering::SeqCst) != my_interrupt {
         crate::log::log("debug", "Interrupted during tool execution");
@@ -1773,7 +1777,7 @@ fn handle_reply(
   let system_prompt = if state.debate_enabled.load(Ordering::SeqCst) {
     system_prompt
   } else {
-    crate::memory::augment_system_prompt(system_prompt, &user_msg, &settings.name)
+    crate::memory::augment_system_prompt(system_prompt, &user_msg, &settings.name, &settings.language)
   };
   let messages =
     create_full_context_messages(system_prompt, user_msg.clone(), conversation_history);

@@ -54,8 +54,9 @@ impl Tool for StoreMemoryTool {
       .ok_or("Missing or invalid 'object'")?;
 
     // Never refuse a fact for its predicate: an unknown one is mapped to the
-    // closest configured predicate, and the reply says so.
-    let (predicate, mapped_from) = crate::memory::resolve_predicate(predicate_name)?;
+    // closest configured predicate (in the turn's language), and the reply says so.
+    let language = crate::memory::journal::current_language().unwrap_or_default();
+    let (predicate, mapped_from) = crate::memory::resolve_predicate(predicate_name, &language)?;
 
     // Optional fields
     let location = tool_call_args
@@ -83,13 +84,14 @@ impl Tool for StoreMemoryTool {
     };
 
     // Embed and persist through the process-wide store
-    let fact = format!("{} {} {}", subject, predicate.name, object);
+    let shown = crate::memory::display_predicate(&predicate.name, &language);
+    let fact = format!("{} {} {}", subject, shown, object);
     let note = match mapped_from {
       Some(original) => format!(
         " (predicate '{}' is not allowed, used the closest allowed one '{}'; allowed: {})",
         original,
-        predicate.name,
-        crate::memory::predicate_names().join(", ")
+        shown,
+        crate::memory::predicate_names_for(&language).join(", ")
       ),
       None => String::new(),
     };
@@ -117,7 +119,9 @@ impl Tool for StoreMemoryTool {
             "predicate": {
               "type": "string",
               "description": "the verb or relation",
-              "enum": crate::memory::predicate_names()
+              "enum": crate::memory::predicate_names_for(
+                &crate::memory::journal::current_language().unwrap_or_default()
+              )
             },
             "object": {
               "type": "string",

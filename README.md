@@ -587,6 +587,17 @@ likes = is liked by
 
 A fresh settings file comes with the full default list (events such as `said`, `wanted`, `planned`, and states such as `is`, `has`, `likes`, `lives in`, `works at`). Edit, add or remove lines freely; without the section the defaults apply.
 
+**Languages.** `[predicates]` is the canonical, English table: the names in it are what the store writes, whatever language an agent speaks. A `[predicates-<lang>]` section gives another language's wording for those same predicates, one line per predicate, `canonical = name | inverse`:
+
+```ini
+[predicates-es]
+lives in = vive en | es el hogar de
+likes = le gusta | gusta a
+said = dijo | fue dicho por
+```
+
+An agent whose `language` is `es` then stores facts with the Spanish names, sees them in its tool's list of allowed predicates, and gets its recalled memories worded in Spanish ("David vive en Madrid"), while the memory itself stays shared with every other agent because the stored predicate is the canonical one. A table can be partial: predicates it does not list keep their English wording. Spanish ships by default; add a table for any other language the same way. An agent whose language has no table uses the English names, with one warning in the log. The language code is the agent's `language` setting reduced to its base (`es-ES` counts as `es`).
+
 **Scope.** There is one memory store for all your agents, and every memory is tagged with the agent whose turn stored it. `scope` decides what an agent gets to see:
 
 * `global` (default): every agent recalls every memory. Right when the memories are facts about you that should follow you from the planner to the explainer.

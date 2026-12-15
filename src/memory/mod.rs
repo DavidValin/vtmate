@@ -464,8 +464,16 @@ impl Memory {
   }
 
   /// One plain-text line per unit, readable by both the LLM and a human:
-  /// `David said hello (in Madrid, 2026-09-17 11:50)`.
+  /// `David said hello (in Madrid, 2026-09-17 11:50)`, predicates in their
+  /// canonical (English) wording.
   pub fn build_context_from_units(units: &[KnowledgeUnit]) -> String {
+    Self::build_context_in(units, "")
+  }
+
+  /// `build_context_from_units` with the predicates worded in `language`
+  /// (the agent's `[predicates-<lang>]` table, canonical wording otherwise).
+  pub fn build_context_in(units: &[KnowledgeUnit], language: &str) -> String {
+    let localized = localized_predicates(language);
     units
       .iter()
       .map(|unit| {
@@ -476,9 +484,14 @@ impl Memory {
           Some(loc) if !loc.trim().is_empty() => format!("in {}, {}", loc, when),
           _ => when,
         };
+        let predicate = localized
+          .iter()
+          .find(|(c, _, _)| *c == normalize(&unit.predicate.name))
+          .map(|(_, name, _)| name.as_str())
+          .unwrap_or(unit.predicate.name.as_str());
         format!(
           "{} {} {} ({})",
-          unit.subject, unit.predicate.name, unit.object, where_when
+          unit.subject, predicate, unit.object, where_when
         )
       })
       .collect::<Vec<_>>()
@@ -704,6 +717,78 @@ pub const DEFAULT_PREDICATES: &[(&str, &str)] = &[
   ("is related to", "is related to"),
 ];
 
+/// Spanish wording of `DEFAULT_PREDICATES`, `(canonical, name, inverse)`, the
+/// default `[predicates-es]` table. `[predicates]` itself is the English one.
+pub const DEFAULT_PREDICATES_ES: &[(&str, &str, &str)] = &[
+  ("believed", "creyó", "fue creído por"),
+  ("assumed", "supuso", "fue supuesto por"),
+  ("made", "hizo", "fue hecho por"),
+  ("saw", "vio", "fue visto por"),
+  ("said", "dijo", "fue dicho por"),
+  ("said to", "le dijo a", "fue informado por"),
+  ("failed at", "fracasó en", "fue un fracaso de"),
+  ("wanted", "quiso", "fue querido por"),
+  ("thought", "pensó", "fue pensado por"),
+  ("asked about", "preguntó por", "fue preguntado por"),
+  ("planned", "planeó", "fue planeado por"),
+  ("requested", "solicitó", "fue solicitado por"),
+  ("ordered", "pidió", "fue pedido por"),
+  ("complained about", "se quejó de", "recibió quejas de"),
+  ("occurred at", "ocurrió en", "fue escenario de"),
+  ("created", "creó", "fue creado por"),
+  ("met with", "se reunió con", "se reunió con"),
+  ("destroyed", "destruyó", "fue destruido por"),
+  ("modified", "modificó", "fue modificado por"),
+  ("examined", "examinó", "fue examinado por"),
+  ("inspected", "inspeccionó", "fue inspeccionado por"),
+  ("evaluated", "evaluó", "fue evaluado por"),
+  ("tested", "probó", "fue probado por"),
+  ("analyzed", "analizó", "fue analizado por"),
+  ("calculated", "calculó", "fue calculado por"),
+  ("estimated", "estimó", "fue estimado por"),
+  ("predicted", "predijo", "fue predicho por"),
+  ("performed", "realizó", "fue realizado por"),
+  ("executed", "ejecutó", "fue ejecutado por"),
+  ("completed", "completó", "fue completado por"),
+  ("succeeded at", "tuvo éxito en", "fue un éxito de"),
+  ("confirmed", "confirmó", "fue confirmado por"),
+  ("approved", "aprobó", "fue aprobado por"),
+  ("denied", "negó", "fue negado por"),
+  ("received", "recibió", "fue recibido por"),
+  ("sent", "envió", "fue enviado por"),
+  ("delivered", "entregó", "fue entregado por"),
+  ("communicated", "comunicó", "fue comunicado por"),
+  ("informed", "informó a", "fue informado por"),
+  ("informed about", "informó sobre", "fue explicado por"),
+  ("questioned", "cuestionó", "fue cuestionado por"),
+  ("inquired about", "indagó sobre", "fue indagado por"),
+  ("participated in", "participó en", "tuvo como participante a"),
+  ("attended", "asistió a", "contó con la asistencia de"),
+  ("presented", "presentó", "fue presentado por"),
+  ("displayed", "mostró", "fue mostrado por"),
+  ("demonstrated", "demostró", "fue demostrado por"),
+  ("is", "es", "describe a"),
+  ("is called", "se llama", "es el nombre de"),
+  ("has", "tiene", "pertenece a"),
+  ("owns", "posee", "es propiedad de"),
+  ("likes", "le gusta", "gusta a"),
+  ("dislikes", "no le gusta", "disgusta a"),
+  ("prefers", "prefiere", "es preferido por"),
+  ("is interested in", "le interesa", "interesa a"),
+  ("knows", "conoce", "es conocido por"),
+  ("needs", "necesita", "es necesitado por"),
+  ("uses", "usa", "es usado por"),
+  ("lives in", "vive en", "es el hogar de"),
+  ("was born in", "nació en", "es el lugar de nacimiento de"),
+  ("works at", "trabaja en", "emplea a"),
+  ("works as", "trabaja como", "es la ocupación de"),
+  ("studies", "estudia", "es estudiado por"),
+  ("speaks", "habla", "es hablado por"),
+  ("is married to", "está casado con", "está casado con"),
+  ("is friends with", "es amigo de", "es amigo de"),
+  ("is related to", "está emparentado con", "está emparentado con"),
+];
+
 /// Install the `[memory]` / `[predicates]` settings for the process. Later
 /// calls are ignored; without a call, `MemorySettings::default()` applies.
 pub fn configure(settings: crate::config::MemorySettings) {
@@ -712,86 +797,6 @@ pub fn configure(settings: crate::config::MemorySettings) {
 
 pub fn settings() -> &'static crate::config::MemorySettings {
   SETTINGS.get_or_init(crate::config::MemorySettings::default)
-}
-
-/// Names the LLM may pick from, in settings order.
-pub fn predicate_names() -> Vec<String> {
-  settings().predicates.iter().map(|(p, _)| p.clone()).collect()
-}
-
-/// The configured predicate called `name` (case-insensitive), with its inverse.
-pub fn predicate(name: &str) -> Option<Predicate> {
-  let wanted = normalize_predicate_name(name);
-  settings()
-    .predicates
-    .iter()
-    .find(|(p, _)| *p == wanted)
-    .map(|(p, i)| Predicate {
-      name: p.clone(),
-      inverse: i.clone(),
-    })
-}
-
-/// A configured predicate for whatever the model wrote: the exact one when it
-/// exists, else the configured predicate whose meaning is closest (by the
-/// same sentence embeddings recall uses). A memory is never refused for its
-/// predicate; the mapping is logged and returned so the caller can report it.
-/// Errors only when the embedding model is unavailable.
-pub fn resolve_predicate(name: &str) -> anyhow::Result<(Predicate, Option<String>)> {
-  if let Some(p) = predicate(name) {
-    return Ok((p, None));
-  }
-  let wanted = normalize_predicate_name(name);
-  anyhow::ensure!(!wanted.is_empty(), "empty predicate");
-  let query = crate::embedding::embed_query(&wanted)?;
-  let table = predicate_embeddings()?;
-  let (best_idx, best_dist) = table
-    .iter()
-    .enumerate()
-    .map(|(i, e)| (i, cosine_distance(&query, e)))
-    .min_by(|a, b| a.1.total_cmp(&b.1))
-    .ok_or_else(|| anyhow::anyhow!("no predicates configured"))?;
-  let (p, i) = &settings().predicates[best_idx];
-  crate::log::log(
-    "info",
-    &format!("memory: predicate '{wanted}' is not configured, using the closest one '{p}' (distance {best_dist:.3})"),
-  );
-  Ok((
-    Predicate {
-      name: p.clone(),
-      inverse: i.clone(),
-    },
-    Some(wanted),
-  ))
-}
-
-/// Lower-case, single-spaced, without the punctuation and leading "to" models
-/// sometimes add ("Lives_In", "lives in:", "to live in").
-fn normalize_predicate_name(name: &str) -> String {
-  let cleaned: String = name
-    .trim()
-    .to_lowercase()
-    .chars()
-    .map(|c| if c == '_' || c == '-' { ' ' } else { c })
-    .filter(|c| c.is_alphanumeric() || c.is_whitespace() || *c == '\'')
-    .collect();
-  cleaned
-    .split_whitespace()
-    .collect::<Vec<_>>()
-    .join(" ")
-}
-
-/// Embeddings of the configured predicate names, computed once per process.
-fn predicate_embeddings() -> anyhow::Result<&'static Vec<Vec<f32>>> {
-  static TABLE: OnceLock<Vec<Vec<f32>>> = OnceLock::new();
-  if let Some(t) = TABLE.get() {
-    return Ok(t);
-  }
-  let mut table = Vec::with_capacity(settings().predicates.len());
-  for (p, _) in &settings().predicates {
-    table.push(crate::embedding::embed_query(p)?);
-  }
-  Ok(TABLE.get_or_init(|| table))
 }
 
 fn cosine_distance(a: &[f32], b: &[f32]) -> f32 {
@@ -868,10 +873,16 @@ pub fn recall_text(query: &str, max: usize, agent: &str) -> anyhow::Result<Vec<R
 }
 
 /// Appends up to `[memory] recall_max` memories relevant to `user_text` to the
-/// system prompt as a short "What you remember" section, for `agent`'s turn.
-/// Returns the prompt unchanged when memory is disabled, nothing relevant is
-/// stored, or memory is unavailable (the failure is logged).
-pub fn augment_system_prompt(system_prompt: String, user_text: &str, agent: &str) -> String {
+/// system prompt as a short "What you remember" section, for `agent`'s turn,
+/// with predicates worded in the agent's `language`. Returns the prompt
+/// unchanged when memory is disabled, nothing relevant is stored, or memory is
+/// unavailable (the failure is logged).
+pub fn augment_system_prompt(
+  system_prompt: String,
+  user_text: &str,
+  agent: &str,
+  language: &str,
+) -> String {
   let cfg = settings();
   if !cfg.enabled {
     return system_prompt;
@@ -899,7 +910,7 @@ pub fn augment_system_prompt(system_prompt: String, user_text: &str, agent: &str
   prompt.push_str(
     "\n\nWhat you remember from earlier conversations (each line: who did what, where, when):\n",
   );
-  for line in Memory::build_context_from_units(&units).lines() {
+  for line in Memory::build_context_in(&units, language).lines() {
     prompt.push_str("- ");
     prompt.push_str(line);
     prompt.push('\n');

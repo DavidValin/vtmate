@@ -47,8 +47,16 @@ impl Tool for ForgetMemoryTool {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     };
-    let predicate = optional("predicate");
+    // The model names predicates in its language; the store keeps canonical ones.
+    let canonical = optional("predicate")
+      .map(|p| {
+        crate::memory::canonical_from_any(p)
+          .map(|c| c.name)
+          .unwrap_or_else(|| p.to_string())
+      });
+    let predicate = canonical.as_deref();
     let object = optional("object");
+    let language = crate::memory::journal::current_language().unwrap_or_default();
 
     let removed = crate::memory::forget_units(subject, predicate, object)?;
     if removed.is_empty() {
@@ -63,7 +71,7 @@ impl Tool for ForgetMemoryTool {
       "Forgot {} memor{}:\n{}",
       removed.len(),
       if removed.len() == 1 { "y" } else { "ies" },
-      Memory::build_context_from_units(&removed)
+      Memory::build_context_in(&removed, &language)
     ))
   }
 
@@ -83,7 +91,9 @@ impl Tool for ForgetMemoryTool {
             "predicate": {
               "type": "string",
               "description": "optional: only forget memories with this predicate",
-              "enum": crate::memory::predicate_names()
+              "enum": crate::memory::predicate_names_for(
+                &crate::memory::journal::current_language().unwrap_or_default()
+              )
             },
             "object": {
               "type": "string",

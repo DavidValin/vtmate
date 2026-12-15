@@ -66,7 +66,7 @@ pub fn spawn(
   std::thread::spawn(move || {
     // Tool calls run on this thread: journal them under this turn, tagged
     // with the agent.
-    let _scope = crate::memory::journal::begin(user_idx, &agent);
+    let _scope = crate::memory::journal::begin(user_idx, &agent, &language);
     let rt = tokio::runtime::Builder::new_current_thread()
       .enable_all()
       .build()
@@ -155,7 +155,7 @@ pub fn messages(history_tail: &[ChatMessage], language: &str) -> Option<Vec<Chat
      (and predicate and object when known). Only call a tool when there is something concrete \
      to store or forget; do not answer in prose.",
     language_name(language),
-    crate::memory::predicate_names().join(", ")
+    crate::memory::predicate_names_for(language).join(", ")
   );
   Some(vec![
     ChatMessage {

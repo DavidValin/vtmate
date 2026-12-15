@@ -125,7 +125,7 @@ fn store_recall_and_forget_through_the_tools() {
   // Undo journal: changes made inside a turn scope are reverted once that
   // turn's user message (index 7 here) is no longer in the history.
   {
-    let _scope = crate::memory::journal::begin(7, "tester");
+    let _scope = crate::memory::journal::begin(7, "tester", "en");
     StoreMemoryTool::new()
       .handle(&json!({ "subject": "Ana", "predicate": "likes", "object": "tea" }))
       .unwrap();
@@ -158,7 +158,7 @@ fn store_recall_and_forget_through_the_tools() {
   .unwrap();
   // A change landing after its turn was undone is reverted on the spot.
   {
-    let _scope = crate::memory::journal::begin(7, "tester");
+    let _scope = crate::memory::journal::begin(7, "tester", "en");
     StoreMemoryTool::new()
       .handle(&json!({ "subject": "Ana", "predicate": "likes", "object": "tea" }))
       .unwrap();
@@ -169,6 +169,33 @@ fn store_recall_and_forget_through_the_tools() {
   }
   crate::memory::with_memory(|m| {
     assert!(m.get_by_subject("Ana").is_empty(), "late change for an undone turn is taken back");
+    Ok(())
+  })
+  .unwrap();
+  crate::memory::journal::clear();
+
+  // Language: a Spanish turn sees Spanish predicate names in the schema, may
+  // store with them, and gets replies and recall worded in Spanish, while
+  // the store keeps the canonical predicate.
+  {
+    let _scope = crate::memory::journal::begin(11, "tester", "es");
+    let schema = StoreMemoryTool::new().json_schema().unwrap();
+    let names = schema["function"]["parameters"]["properties"]["predicate"]["enum"].clone();
+    assert!(names.as_array().unwrap().iter().any(|n| n == "vive en"), "{names}");
+    let stored = StoreMemoryTool::new()
+      .handle(&json!({ "subject": "Ana", "predicate": "Vive en", "object": "Lisboa" }))
+      .unwrap();
+    assert_eq!(stored, "Stored memory: Ana vive en Lisboa");
+    let out = RememberTool::new().handle(&json!({ "query": "Ana lives in Lisboa" })).unwrap();
+    assert!(out.contains("Ana vive en Lisboa"), "{out}");
+    let forgot = ForgetMemoryTool::new()
+      .handle(&json!({ "subject": "Ana", "predicate": "vive en" }))
+      .unwrap();
+    assert!(forgot.starts_with("Forgot 1 memory:\nAna vive en Lisboa"), "{forgot}");
+  }
+  crate::memory::with_memory(|m| {
+    assert!(m.get_by_subject("Ana").is_empty());
+    assert_eq!(m.get_by_predicate("lives in").len(), 1, "canonical name is what is stored");
     Ok(())
   })
   .unwrap();

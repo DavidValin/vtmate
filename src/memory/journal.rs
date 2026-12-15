@@ -34,7 +34,7 @@ pub struct TurnScope {
   _private: (),
 }
 
-pub fn begin(user_idx: usize, agent: &str) -> TurnScope {
+pub fn begin(user_idx: usize, agent: &str, language: &str) -> TurnScope {
   let seq = {
     let mut s = state();
     s.next_seq += 1;
@@ -45,9 +45,15 @@ pub fn begin(user_idx: usize, agent: &str) -> TurnScope {
       seq,
       user_idx,
       agent: agent.to_string(),
+      language: language.to_string(),
     })
   });
   TurnScope { _private: () }
+}
+
+/// The language of the turn running on this thread, if a scope is open.
+pub fn current_language() -> Option<String> {
+  SCOPE.with(|c| c.borrow().as_ref().map(|s| s.language.clone()))
 }
 
 impl Drop for TurnScope {
@@ -117,6 +123,7 @@ struct Scope {
   seq: u64,
   user_idx: usize,
   agent: String,
+  language: String,
 }
 
 thread_local! {
