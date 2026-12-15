@@ -39,10 +39,18 @@ static STOPPING: AtomicBool = AtomicBool::new(false);
 /// start the detached child and wait until it answers on the socket.
 pub fn spawn_detached(args: &Args) -> ! {
   if let Some(status) = ipc::probe(PROBE_TIMEOUT) {
-    println!(
-      "vtmate daemon already running (pid {}, agent '{}'). Run `vtmate` to attach.",
-      status.pid, status.agent
-    );
+    if status.daemon {
+      println!(
+        "vtmate daemon already running (pid {}, agent '{}'). Run `vtmate` to attach.",
+        status.pid, status.agent
+      );
+    } else {
+      // Its socket must stay: removing the runtime files here would cut it off.
+      println!(
+        "✗ a vtmate terminal session (pid {}) is running and owns the memory store. Close it first, then start the daemon.",
+        status.pid
+      );
+    }
     plain_exit(1);
   }
   paths::remove_runtime_files();
@@ -254,7 +262,8 @@ fn print_shortcut_help(d: &config::DaemonSettings) {
 
 /// `vtmate --daemon-stop`
 pub fn stop_running() -> ! {
-  let Some(status) = ipc::probe(PROBE_TIMEOUT) else {
+  // a terminal session answering on the socket is not ours to stop
+  let Some(status) = ipc::probe(PROBE_TIMEOUT).filter(|s| s.daemon) else {
     println!("vtmate daemon is not running.");
     plain_exit(0);
   };
@@ -282,9 +291,16 @@ pub fn stop_running() -> ! {
 /// `vtmate --daemon-status`
 pub fn print_status() -> ! {
   match ipc::probe(PROBE_TIMEOUT) {
-    Some(s) => {
+    Some(s) if s.daemon => {
       print_status_view(&s);
       plain_exit(0);
+    }
+    Some(s) => {
+      println!(
+        "vtmate daemon is not running (a vtmate terminal session, pid {}, owns the memory store).",
+        s.pid
+      );
+      plain_exit(1);
     }
     None => {
       println!("vtmate daemon is not running.");
@@ -318,6 +334,46 @@ pub fn request_stop() {
     on_exit();
     std::process::exit(0);
   });
+}
+
+/// Terminal sessions (conversation, quiet, debate): own the daemon socket for
+/// as long as the process runs, so `vtmate --import-memories` typed in another
+/// terminal is executed by this process, the only one sled lets open the store
+/// (`server::handle_connection` answers status and imports, refuses attach
+/// and control). When another vtmate already owns the socket it also owns
+/// the store, so this session runs without memory and says so, instead of
+/// failing on sled's lock at the first recall. Nothing to own when memory is
+/// off in the settings.
+pub fn serve_session_socket() {
+  if !crate::memory::settings().enabled {
+    return;
+  }
+  match bind_listener() {
+    Ok(listener) => {
+      let _ = server::INFO.set(server::DaemonInfo {
+        hotkeys: Vec::new(),
+        started: Instant::now(),
+      });
+      // `util::terminate` is the exit path every close funnels through; a
+      // crash leaves the file behind, and `probe` / `bind_listener` treat a
+      // socket nobody answers on as stale.
+      util::set_exit_hook(Box::new(|| {
+        #[cfg(unix)]
+        {
+          let _ = std::fs::remove_file(paths::socket_file());
+        }
+      }));
+      // no controller in a terminal session: the client-event receiver is
+      // dropped, and the server only ever reaches it for daemon messages
+      let (tx_client, _rx_client) = unbounded::<server::ClientEvent>();
+      thread::spawn(move || server::server_thread(listener, tx_client));
+    }
+    Err(e) => {
+      let reason = format!("{}; this session runs without memory", e);
+      crate::log::log("warning", &format!("memory: {}", reason));
+      crate::memory::mark_unavailable(reason);
+    }
+  }
 }
 
 /// Tell attached clients goodbye and remove the runtime files. Runs from
@@ -459,6 +515,11 @@ pub fn run_foreground(args: &Args) -> ! {
   crate::assets::ensure_assets_env();
   crate::assets::ensure_supertonic2_assets();
   crate::assets::ensure_supertonic3_assets();
+  if crate::memory::settings().enabled {
+    // extraction, recall and ipc imports all embed with this model
+    crate::assets::ensure_memory_embedding_assets();
+    crate::embedding::warm_up();
+  }
 
   let channels = engine::Channels::new();
   crate::log::set_tx_ui_sender(channels.tx_ui.clone());
@@ -482,6 +543,9 @@ pub fn run_foreground(args: &Args) -> ! {
     },
   )
   .unwrap_or_else(|e| fail_start(&format!("audio setup failed: {}", e), EXIT_BAD_SETTINGS));
+  // memory notices ("Imported 3 memories", "Remembered: ...") reach attached
+  // terminals through the UI sink like every other line
+  let _ = crate::memory::TX_UI.set(eng.tx_ui.clone());
 
   thread::spawn({
     let inputs = controller::ControllerInputs {
@@ -538,10 +602,15 @@ fn bind_listener() -> std::io::Result<interprocess::local_socket::Listener> {
   match ListenerOptions::new().name(name.clone()).create_sync() {
     Ok(l) => Ok(l),
     Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
-      if ipc::probe(PROBE_TIMEOUT).is_some() {
+      if let Some(status) = ipc::probe(PROBE_TIMEOUT) {
+        let who = if status.daemon {
+          "another vtmate daemon"
+        } else {
+          "a vtmate terminal session"
+        };
         return Err(std::io::Error::new(
           std::io::ErrorKind::AddrInUse,
-          "another vtmate daemon is running",
+          format!("{} (pid {}) is running and owns the memory store", who, status.pid),
         ));
       }
       #[cfg(unix)]

@@ -105,7 +105,34 @@ pub fn status_view(state: &AppState, clients: usize) -> StatusView {
     clients,
     hotkeys: info.map(|i| i.hotkeys.clone()).unwrap_or_default(),
     uptime_s: info.map(|i| i.started.elapsed().as_secs()).unwrap_or(0),
+    daemon: state.daemon_mode.load(Ordering::Relaxed),
   }
+}
+
+/// `--import-memories` sent from another terminal, run here because this
+/// process holds the store: the same path as the model's facts (predicate
+/// resolution, embedding with the already loaded model, dedupe), on the
+/// connection's thread. Outside any turn scope, so Undo never reverts it.
+fn import_memories(text: &str, default_agent: Option<&str>) -> crate::memory::io::ImportReport {
+  let report = crate::memory::io::import(text, default_agent);
+  crate::log::log(
+    "info",
+    &format!(
+      "memory: import over ipc: {} new, {} refreshed, {} skipped",
+      report.stored,
+      report.refreshed,
+      report.skipped.len()
+    ),
+  );
+  if report.stored + report.refreshed > 0 {
+    crate::memory::notify_ui(format!(
+      "Imported {} memories ({} new, {} refreshed)",
+      report.stored + report.refreshed,
+      report.stored,
+      report.refreshed
+    ));
+  }
+  report
 }
 
 /// Accept loop. One reader thread (and one writer thread for attached
@@ -248,7 +275,27 @@ fn handle_connection(stream: interprocess::local_socket::Stream, tx_client: Send
     Ok(Some(m)) => m,
     _ => return,
   };
+  // A terminal session owns the socket only for the memory store: it answers
+  // status and imports, nothing that drives or stops it.
+  if !state.daemon_mode.load(Ordering::Relaxed)
+    && !matches!(first, ClientMsg::Status | ClientMsg::ImportMemories { .. })
+  {
+    let _ = write_msg(
+      &mut writer,
+      &ServerMsg::Error {
+        message: format!(
+          "vtmate (pid {}) is a terminal session, not a daemon: it takes memory imports but no attach or control",
+          std::process::id()
+        ),
+      },
+    );
+    return;
+  }
   match first {
+    ClientMsg::ImportMemories { text, default_agent } => {
+      let report = import_memories(&text, default_agent.as_deref());
+      let _ = write_msg(&mut writer, &ServerMsg::ImportReport(report));
+    }
     ClientMsg::Status => {
       let _ = write_msg(
         &mut writer,
@@ -326,7 +373,7 @@ fn handle_connection(stream: interprocess::local_socket::Stream, tx_client: Send
             registry.broadcast(ServerMsg::Status(status_view(state, registry.len())));
           }
           Ok(Some(ClientMsg::Detach)) | Ok(None) | Err(_) => break,
-          Ok(Some(ClientMsg::Attach { .. })) => {}
+          Ok(Some(ClientMsg::Attach { .. })) | Ok(Some(ClientMsg::ImportMemories { .. })) => {}
         }
       }
       registry.remove(id);

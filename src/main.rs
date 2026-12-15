@@ -111,7 +111,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     && !args.list_voices
     && args.stt.is_none();
   if bare_conversation_mode {
-    if daemon::ipc::probe(Duration::from_millis(300)).is_some() {
+    // A terminal session answering instead of a daemon takes no attach: this
+    // run goes on as its own session (without memory, which that one owns).
+    if daemon::ipc::probe(Duration::from_millis(300)).is_some_and(|s| s.daemon) {
       attach::run(&args);
     }
     // A daemon process exists but did not answer in time (busy, still
@@ -119,7 +121,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if let Some(pid) = daemon::paths::read_pid().filter(|p| daemon::paths::pid_alive(*p)) {
       for _ in 0..10 {
         thread::sleep(Duration::from_millis(300));
-        if daemon::ipc::probe(Duration::from_millis(500)).is_some() {
+        if daemon::ipc::probe(Duration::from_millis(500)).is_some_and(|s| s.daemon) {
           attach::run(&args);
         }
       }
@@ -774,6 +776,10 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     .max_turns
     .store(args.max_turns.unwrap_or(0), Ordering::SeqCst);
   state::GLOBAL_STATE.set(state.clone()).unwrap();
+  // Own the daemon socket for this session's lifetime: `vtmate
+  // --import-memories` typed in another terminal is executed by this process,
+  // the one holding the store (see daemon::serve_session_socket).
+  daemon::serve_session_socket();
   // Set here rather than left for conversation_thread's own seeding: that
   // only runs after crate::stt::init loads the Whisper model, which can take
   // a few seconds, and the bottom bar (started right below) would otherwise
@@ -1208,11 +1214,31 @@ fn run_clone_voice_cli(voice_name: &str, language: &str, wav_file: &str, ref_tex
 fn run_memory_cli(args: &config::Args) -> i32 {
   use crate::memory::with_memory;
 
-  if let Some(path) = &args.export_memories {
-    return export_memories(path);
+  // [memory] / [predicates]: a local import resolves predicates against the
+  // configured list, like the running instance does.
+  let _ = config::ensure_settings_file();
+  match config::resolve_settings_path().and_then(|p| config::load_memory_settings(&p)) {
+    Ok(m) => memory::configure(m),
+    Err(e) => {
+      eprintln!("✗ Failed to load settings: {}", e);
+      return 1;
+    }
   }
+
   if let Some(path) = &args.import_memories {
     return import_memories(path, args.agent.as_deref());
+  }
+  // Everything below opens the store here, which sled refuses while another
+  // vtmate holds it: say which one, instead of surfacing its lock error.
+  if let Some(status) = daemon::ipc::probe(Duration::from_millis(300)) {
+    eprintln!(
+      "✗ vtmate (pid {}) is running and owns the memory store. Only --import-memories works meanwhile (the running vtmate performs it); for the rest use its memory browser (`m`) or close it first.",
+      status.pid
+    );
+    return 1;
+  }
+  if let Some(path) = &args.export_memories {
+    return export_memories(path);
   }
 
   let lines: anyhow::Result<Vec<String>> = if let Some(query) = &args.query_memory {
@@ -1348,6 +1374,9 @@ fn export_memories(path: &str) -> i32 {
 
 /// `--import-memories <file>`: JSON lines or `subject | predicate | object | location`
 /// per line; `-` reads stdin. Lines without an agent get `default_agent` (-a).
+/// While a vtmate runs (daemon or terminal session) it owns the store, so the
+/// import is sent to it over ipc and performed there; otherwise it is done
+/// here. Same report and exit codes either way.
 fn import_memories(path: &str, default_agent: Option<&str>) -> i32 {
   let text = if path == "-" {
     let mut s = String::new();
@@ -1365,7 +1394,29 @@ fn import_memories(path: &str, default_agent: Option<&str>) -> i32 {
       }
     }
   };
-  let report = crate::memory::io::import(&text, default_agent);
+  let report = if let Some(status) = daemon::ipc::probe(Duration::from_millis(300)) {
+    match daemon::ipc::import_into_running(&text, default_agent) {
+      Ok(report) => {
+        eprintln!(
+          "Imported through the running vtmate (pid {}); the memories are live there already",
+          status.pid
+        );
+        report
+      }
+      Err(e) => {
+        eprintln!("memory error: import through the running vtmate (pid {}) failed: {e}", status.pid);
+        return 1;
+      }
+    }
+  } else {
+    // Open the store first: a failure here (another process holds it) is one
+    // clear line rather than the same error repeated for every fact.
+    if let Err(e) = crate::memory::with_memory(|_| Ok(())) {
+      eprintln!("memory error: {e:#}");
+      return 1;
+    }
+    crate::memory::io::import(&text, default_agent)
+  };
   eprintln!(
     "Imported {} new, refreshed {} existing, skipped {}",
     report.stored,

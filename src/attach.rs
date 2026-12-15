@@ -197,7 +197,9 @@ pub fn run(args: &crate::config::Args) -> ! {
           Ok(Some(ServerMsg::Error { message })) => {
             forward(format!("line|\x1b[31m✗ daemon: {}\x1b[0m", message));
           }
-          Ok(Some(ServerMsg::Snapshot { .. })) | Ok(Some(ServerMsg::Status(_))) => {}
+          Ok(Some(ServerMsg::Snapshot { .. }))
+          | Ok(Some(ServerMsg::Status(_)))
+          | Ok(Some(ServerMsg::ImportReport(_))) => {}
           Ok(None) | Err(_) => {
             *exit_reason.lock().unwrap() = Some("connection to the daemon lost".to_string());
             break;

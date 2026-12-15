@@ -20,7 +20,9 @@
 //   embedding-model/       ONNX model + tokenizer (assets.rs)
 //
 // The store is opened once per process (`with_memory`); sled holds an exclusive
-// lock, so a second vtmate process cannot open it while the first runs.
+// lock, so a second vtmate process cannot open it while the first runs. The
+// process that owns it also owns the daemon socket, and `--import-memories`
+// from another terminal is executed by it over ipc (daemon::server).
 
 use crossbeam_channel::Sender;
 use hnsw_rs::prelude::*;
@@ -685,7 +687,7 @@ impl Memory {
 /// Show a memory notice in the UI on its own dimmed line. While a reply is
 /// streaming or speaking it is held back, so it cannot cut the reply's text,
 /// and `flush_ui_notices` shows it once the turn is over.
-fn notify_ui(text: String) {
+pub fn notify_ui(text: String) {
   let in_flight = crate::state::GLOBAL_STATE
     .get()
     .map_or(false, |s| s.reply_in_flight.load(std::sync::atomic::Ordering::Relaxed));
@@ -753,9 +755,20 @@ pub fn with_memory<R>(f: impl FnOnce(&mut Memory) -> anyhow::Result<R>) -> anyho
     .lock()
     .unwrap_or_else(|poisoned| poisoned.into_inner());
   if guard.is_none() {
+    if let Some(reason) = UNAVAILABLE.get() {
+      anyhow::bail!("{reason}");
+    }
     *guard = Some(Memory::open(&memory_dir())?);
   }
   f(guard.as_mut().expect("memory opened above"))
+}
+
+/// Declare the store off limits for this process: another vtmate owns it (it
+/// holds the daemon socket, see `daemon::serve_session_socket`), so every
+/// `with_memory` call fails with `reason` instead of sled's lock error. No
+/// effect once the store is open; the first call wins.
+pub fn mark_unavailable(reason: String) {
+  let _ = UNAVAILABLE.set(reason);
 }
 
 /// `~/.vtmate/memory`, or the VTMATE_MEMORY_DIRECTORY environment variable.
@@ -1296,6 +1309,8 @@ static SETTINGS: OnceLock<Mutex<Arc<crate::config::MemorySettings>>> = OnceLock:
 /// Bumped by `configure`; the per-language predicate embedding cache is keyed by it.
 static SETTINGS_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PENDING_NOTICES: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+/// Set by `mark_unavailable`: why this process must not open the store.
+static UNAVAILABLE: OnceLock<String> = OnceLock::new();
 
 const META_NEXT_ID: &[u8] = b"next_id";
 const META_DIM: &[u8] = b"dim";

@@ -407,6 +407,7 @@ Platform notes:
 * Linux: X11 only (Wayland has no global shortcuts nor a readable selection; under Wayland run vtmate in an X11 session). The selection is the primary selection (whatever is highlighted), no `Ctrl+C` needed.
 * Windows / macOS: the selection is read by simulating `Ctrl+C` / `Cmd+C` and the clipboard is restored afterwards (text only). On macOS the vtmate binary needs the Accessibility permission (System Settings → Privacy & Security → Accessibility) to simulate keys. On Windows, `ctrl+alt` is the same as `AltGr` on some keyboard layouts: rebind those if the daemon reports them as taken.
 * `vtmate --daemon` detaches from the terminal. To start it at login use your session autostart, a systemd user unit, a launchd agent or the Task Scheduler running `vtmate --daemon`.
+* A plain terminal session (conversation, quiet or debate mode) listens on the same socket while it runs, only so that `vtmate --import-memories` from another terminal reaches the process holding the memory store (see Memory). It takes no attach: `vtmate` typed meanwhile starts a second session without memory, and `vtmate --daemon` asks you to close the session first.
 
 ###  Read mode (file to speech)
 
@@ -654,6 +655,8 @@ Ana | works at | the hospital
 ```
 
 Imported facts go through the same path as the model's: the predicate must be one of the configured ones (an unknown one is mapped to the closest, and the summary says so), each fact is embedded for recall, and a fact already stored is refreshed rather than duplicated, so importing the same file twice is harmless. Lines that name no agent are tagged with the agent given with `-a`, or left untagged. The exit code is 2 when any line was skipped, with the line numbers and reasons printed.
+
+Importing works while vtmate is running, daemon or not, with no restart: the store can only be open in one process at a time, so a running vtmate owns it and `--import-memories` hands the file to that process, which embeds and stores the facts itself (its model is already loaded, so this is the fast case) and sends the summary back. The memories are usable in the very next turn, and the session shows an `Imported N memories` line. With no vtmate running, the import opens the store directly. The other memory commands (`--get-memories…`, `--query-memory`, `--export-memories`) open the store themselves, so they ask you to close vtmate first; while it runs, browse with the `m` key instead.
 
 Environment overrides: `VTMATE_MEMORY_DIRECTORY` (the store) and `VTMATE_MEMORY_EMBEDDING_DIRECTORY` (the embedding model files).
 

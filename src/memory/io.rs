@@ -61,8 +61,9 @@ pub fn export_jsonl() -> anyhow::Result<String> {
   Ok(out)
 }
 
-/// What an import did, for the summary.
-#[derive(Debug, Default, PartialEq)]
+/// What an import did, for the summary. Serializable: when a running vtmate
+/// owns the store the import runs there and the report travels back over ipc.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImportReport {
   pub stored: usize,
   pub refreshed: usize,
@@ -205,6 +206,19 @@ mod tests {
     assert!(parse_line("Ana | likes").is_err());
     assert!(parse_line("Ana | | tea").is_err());
     assert!(parse_line("a | b | c | d | e").is_err());
+  }
+
+  #[test]
+  fn import_report_round_trips_over_json() {
+    let report = ImportReport {
+      stored: 2,
+      refreshed: 1,
+      mapped: vec![(3, "resides in".into(), "lives in".into())],
+      skipped: vec![(5, "invalid JSON: expected value".into())],
+    };
+    let line = serde_json::to_string(&report).unwrap();
+    let back: ImportReport = serde_json::from_str(&line).unwrap();
+    assert_eq!(back, report);
   }
 
   #[test]
