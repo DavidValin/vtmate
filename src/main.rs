@@ -1270,13 +1270,38 @@ fn run_memory_cli(args: &config::Args) -> i32 {
   }
 }
 
-/// One memory as the CLI prints it: the unit line, prefixed with the agent that
-/// stored it when known.
+/// One memory as the CLI prints it: `[agent] subject predicate object (in
+/// location, date)`, each part in its own colour on a terminal, plain text
+/// when piped.
 fn describe_memory(unit: &crate::memory::KnowledgeUnit) -> String {
-  let line = crate::memory::Memory::build_context_from_units(std::slice::from_ref(unit));
-  if unit.agent.trim().is_empty() {
-    line
-  } else {
-    format!("[{}] {}", unit.agent, line)
+  let colour = std::io::stdout().is_terminal();
+  let paint = |code: &str, text: &str| -> String {
+    if colour {
+      format!("\x1b[{code}m{text}\x1b[0m")
+    } else {
+      text.to_string()
+    }
+  };
+  let when = chrono::DateTime::<chrono::Local>::from(unit.timestamp)
+    .format("%Y-%m-%d %H:%M")
+    .to_string();
+  let mut line = String::new();
+  if !unit.agent.trim().is_empty() {
+    line.push_str(&paint("90", &format!("[{}]", unit.agent)));
+    line.push(' ');
   }
+  line.push_str(&paint("32", &unit.subject)); // green
+  line.push(' ');
+  line.push_str(&paint("34", &unit.predicate.name)); // blue
+  line.push(' ');
+  line.push_str(&paint("35", &unit.object)); // magenta
+  line.push_str(" (");
+  if let Some(loc) = unit.location.as_deref().filter(|l| !l.trim().is_empty()) {
+    line.push_str("in ");
+    line.push_str(&paint("36", loc)); // cyan
+    line.push_str(", ");
+  }
+  line.push_str(&paint("33", &when)); // yellow
+  line.push(')');
+  line
 }

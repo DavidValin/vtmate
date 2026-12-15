@@ -606,7 +606,7 @@ vtmate --get-memories-by-agent "main agent"    # stored during that agent's turn
 vtmate --query-memory "where does David live"  # nearest memories, with their distance
 ```
 
-Each printed memory is prefixed with the agent that stored it, as `[main agent] David lives in Madrid (in Spain, 2026-12-15 10:42)`. Undo (the same key that reverts the last message) also reverts the memories that message produced.
+Each printed memory reads `[main agent] David lives in Madrid (in Spain, 2026-12-15 10:42)`, prefixed with the agent that stored it and coloured by part on a terminal (plain when piped). Undo (the same key that reverts the last message) also reverts the memories that message produced.
 
 Environment overrides: `VTMATE_MEMORY_DIRECTORY` (the store) and `VTMATE_MEMORY_EMBEDDING_DIRECTORY` (the embedding model files).
 
