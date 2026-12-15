@@ -231,7 +231,10 @@ pub fn messages(history_tail: &[ChatMessage], language: &str) -> Option<Vec<Chat
      \n\
      Each fact is subject / predicate / object. The subject is the person or thing the fact is \
      about: the user themselves when they talk about themselves (their name if they have said \
-     it, otherwise the word \"user\"), never a verb or a piece of the sentence. The object is \
+     it, otherwise the word \"user\"), but when the user reports what someone else said, did, \
+     wants or is, that person is the subject, never the user. For reported speech the predicate \
+     is \"said\" (or \"said to\" with the listener as object) and the object is what was said, \
+     in full. Never a verb or a piece of the sentence as subject. The object is \
      the value of the fact and carries ALL the detail the user gave: the place, the thing, the \
      amount, and every qualifier the user gave (price, time, companions, purpose). Never shorten \
      it to one generic word: keep the place and the qualifiers in the object. A message with \
