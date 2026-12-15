@@ -45,6 +45,71 @@ pub fn get_available_tools() -> Result<Vec<Value>, Box<dyn std::error::Error + S
   Ok(vec![StoreMemoryTool::new().json_schema()?])
 }
 
+/// The built-in tools, in the order the settings popup offers them.
+pub const BUILTIN_TOOL_NAMES: [&str; 10] = [
+  "web_fetch",
+  "search",
+  "read_file",
+  "glob",
+  "grep",
+  "apply_patch",
+  "bash_command",
+  "remember",
+  "store_memory",
+  "forget_memory",
+];
+
+/// One tool an agent can be given in its `tools` setting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolInfo {
+  pub name: String,
+  /// The one-line description the tool's schema carries.
+  pub description: String,
+}
+
+/// Every tool an agent may list: the built-ins, then the HTTP request tools
+/// defined under `~/.vtmate/tools/http_requests`, each with its description.
+pub fn available_tools() -> Vec<ToolInfo> {
+  let mut out: Vec<ToolInfo> = BUILTIN_TOOL_NAMES
+    .iter()
+    .map(|name| ToolInfo {
+      name: name.to_string(),
+      description: builtin_schema(name)
+        .and_then(|schema| schema.ok())
+        .and_then(|schema| {
+          schema["function"]["description"]
+            .as_str()
+            .map(str::to_string)
+        })
+        .unwrap_or_default(),
+    })
+    .collect();
+  for def in http_request::load_http_request_definitions() {
+    out.push(ToolInfo {
+      name: def.tool_definition.name,
+      description: def.tool_definition.description,
+    });
+  }
+  out
+}
+
+/// The schema of a built-in tool, `None` for any other name.
+fn builtin_schema(name: &str) -> Option<Result<Value, Box<dyn std::error::Error + Send + Sync>>> {
+  Some(match name {
+    "web_fetch" => WebFetchTool::new().json_schema(),
+    "bash_command" => BashCommandTool::new().json_schema(),
+    "search" => SearchTool::new().json_schema(),
+    "apply_patch" => ApplyPatchTool::new().json_schema(),
+    "read_file" => ReadFileTool::new().json_schema(),
+    "glob" => GlobTool::new().json_schema(),
+    "grep" => GrepTool::new().json_schema(),
+    "store_memory" => StoreMemoryTool::new().json_schema(),
+    "forget_memory" => ForgetMemoryTool::new().json_schema(),
+    "remember" => RememberTool::new().json_schema(),
+    _ => return None,
+  })
+}
+
 // Global cache for dynamically loaded HTTP request tools
 static HTTP_REQUEST_TOOLS: OnceLock<Vec<HttpRequestTool>> = OnceLock::new();
 

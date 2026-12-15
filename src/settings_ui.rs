@@ -67,6 +67,7 @@ pub enum Field {
   BaseUrl,
   Model,
   MemoryModel,
+  Tools,
   ApiKey,
   WhisperModel,
   Threshold,
@@ -74,7 +75,7 @@ pub enum Field {
   SystemPrompt,
 }
 
-pub const FIELDS: [Field; 15] = [
+pub const FIELDS: [Field; 16] = [
   Field::Name,
   Field::Tts,
   Field::Language,
@@ -89,10 +90,14 @@ pub const FIELDS: [Field; 15] = [
   Field::BaseUrl,
   Field::Model,
   Field::MemoryModel,
+  Field::Tools,
   Field::ApiKey,
   Field::WhisperModel,
   Field::SystemPrompt,
 ];
+
+/// Suggestion rows shown under the Tools field at once.
+const TOOL_ROWS: usize = 6;
 
 /// The TTS engines an agent can speak with.
 pub const TTS_ENGINES: [&str; 4] = ["supertonic3", "supertonic2", "kokoro", "opentts"];
@@ -133,6 +138,17 @@ pub struct Form {
   /// from an empty list (never fetched yet) is not mistaken for one missing
   /// from a genuinely empty (never-pulled) ollama.
   pub ollama_fetched_once: bool,
+  /// The Tools field as typed, comma separated. `draft.tools` is parsed from
+  /// it on every edit, so a trailing comma or space survives while typing.
+  #[serde(default)]
+  pub tools_text: String,
+  /// Highlighted row of the suggestion list under the Tools field, if any.
+  #[serde(default)]
+  pub tools_pick: Option<usize>,
+  /// `(name, description)` of every tool an agent may be given, read when
+  /// the form opens - see `tools::available_tools`.
+  #[serde(default)]
+  pub tools_available: Vec<(String, String)>,
 }
 
 impl Form {
@@ -144,6 +160,17 @@ impl Form {
   }
   fn field(&self) -> Option<Field> {
     self.fields().get(self.cursor).copied()
+  }
+  /// What a text field shows: the Tools entry as typed, else the draft's value.
+  fn text(&self, field: Field) -> String {
+    if field == Field::Tools {
+      self.tools_text.clone()
+    } else {
+      field_text(&self.draft, field)
+    }
+  }
+  fn tool_names(&self) -> Vec<String> {
+    self.tools_available.iter().map(|(n, _)| n.clone()).collect()
   }
 }
 
@@ -527,6 +554,8 @@ fn new_agent(ui: &mut SettingsUi) {
     editing: None,
     caret: draft.name.chars().count(),
     original: draft.clone(),
+    tools_text: draft.tools.join(", "),
+    tools_available: available_tools(),
     draft,
     ..Form::default()
   };
@@ -544,6 +573,8 @@ fn edit_agent(ui: &mut SettingsUi) {
     editing: Some(ui.cursor),
     caret: agent.name.chars().count(),
     original: agent.clone(),
+    tools_text: agent.tools.join(", "),
+    tools_available: available_tools(),
     draft: agent,
     ..Form::default()
   };
@@ -626,6 +657,7 @@ fn form_key(ui: &mut SettingsUi, k: &KeyEvent) {
     Some(Field::Name)
       | Some(Field::BaseUrl)
       | Some(Field::MemoryModel)
+      | Some(Field::Tools)
       | Some(Field::ApiKey)
       | Some(Field::WhisperModel)
       | Some(Field::SystemPrompt)
@@ -638,6 +670,13 @@ fn form_key(ui: &mut SettingsUi, k: &KeyEvent) {
     && crate::llm_cli::is_cli_provider(&ui.form.draft.provider)
     && !crate::llm_cli::static_models(&ui.form.draft.provider).is_empty())
     || (field == Some(Field::WhisperModel) && !crate::config::whisper_models_available().is_empty());
+
+  // The Tools field has a suggestion list hanging under it: ↑/↓ walk it and
+  // TAB / ENTER take the highlighted tool. With nothing highlighted those
+  // keys do what they do on every other field.
+  if field == Some(Field::Tools) && tools_key(ui, k) {
+    return;
+  }
 
   match k.code {
     KeyCode::Esc => {
@@ -679,36 +718,36 @@ fn form_key(ui: &mut SettingsUi, k: &KeyEvent) {
   match k.code {
     KeyCode::Left if model_cycles_while_editable => {
       step_value(ui, field, -1);
-      ui.form.caret = field_text(&ui.form.draft, field).chars().count();
+      ui.form.caret = ui.form.text(field).chars().count();
     }
     KeyCode::Right if model_cycles_while_editable => {
       step_value(ui, field, 1);
-      ui.form.caret = field_text(&ui.form.draft, field).chars().count();
+      ui.form.caret = ui.form.text(field).chars().count();
     }
     KeyCode::Left if in_text => {
       ui.form.caret = ui.form.caret.saturating_sub(1);
     }
     KeyCode::Right if in_text => {
-      let len = field_text(&ui.form.draft, field).chars().count();
+      let len = ui.form.text(field).chars().count();
       ui.form.caret = (ui.form.caret + 1).min(len);
     }
     KeyCode::Left => step_value(ui, field, -1),
     KeyCode::Right => step_value(ui, field, 1),
     KeyCode::Home if in_text => ui.form.caret = 0,
     KeyCode::End if in_text => {
-      ui.form.caret = field_text(&ui.form.draft, field).chars().count();
+      ui.form.caret = ui.form.text(field).chars().count();
     }
     KeyCode::Backspace if in_text => {
       if ui.form.caret > 0 {
         let caret = ui.form.caret - 1;
-        let mut text = field_text(&ui.form.draft, field);
+        let mut text = ui.form.text(field);
         crate::text_field::remove_char_at(&mut text, caret);
         set_field_text(ui, field, text);
         ui.form.caret = caret;
       }
     }
     KeyCode::Delete if in_text => {
-      let mut text = field_text(&ui.form.draft, field);
+      let mut text = ui.form.text(field);
       if ui.form.caret < text.chars().count() {
         let caret = ui.form.caret;
         crate::text_field::remove_char_at(&mut text, caret);
@@ -720,9 +759,171 @@ fn form_key(ui: &mut SettingsUi, k: &KeyEvent) {
     }
     _ => {}
   }
+  if field == Field::Tools {
+    after_tools_edit(ui);
+  }
+}
+
+/// ↑/↓, TAB and ENTER on the Tools field, when the suggestion list takes
+/// them: `true` when the key was consumed here. The list hangs under the
+/// input like a dropdown: ↓ from the input highlights the first row, ↑ from
+/// the first row goes back to the input, and ↑ from the input or ↓ past the
+/// last row leave the field the way they do anywhere else.
+fn tools_key(ui: &mut SettingsUi, k: &KeyEvent) -> bool {
+  let names = ui.form.tool_names();
+  let suggestions = tool_suggestions(&ui.form.tools_text, ui.form.caret, &names);
+  match k.code {
+    KeyCode::Down if !suggestions.is_empty() => match ui.form.tools_pick {
+      None => {
+        ui.form.tools_pick = Some(0);
+        true
+      }
+      Some(i) if i + 1 < suggestions.len() => {
+        ui.form.tools_pick = Some(i + 1);
+        true
+      }
+      Some(_) => {
+        ui.form.tools_pick = None;
+        false
+      }
+    },
+    KeyCode::Up if !suggestions.is_empty() => match ui.form.tools_pick {
+      Some(0) => {
+        ui.form.tools_pick = None;
+        true
+      }
+      Some(i) => {
+        ui.form.tools_pick = Some((i - 1).min(suggestions.len() - 1));
+        true
+      }
+      None => false,
+    },
+    KeyCode::Tab | KeyCode::Enter => match ui.form.tools_pick.and_then(|i| suggestions.get(i)) {
+      Some(name) => {
+        let (text, caret) = accept_tool(&ui.form.tools_text, ui.form.caret, name);
+        set_field_text(ui, Field::Tools, text);
+        ui.form.caret = caret;
+        ui.form.tools_pick = None;
+        true
+      }
+      None => false,
+    },
+    _ => false,
+  }
+}
+
+/// After typing or moving the caret in the Tools field: the best match for
+/// the entry being typed is highlighted, so ENTER or TAB takes it at once;
+/// an empty entry highlights nothing, so those keys move on instead.
+fn after_tools_edit(ui: &mut SettingsUi) {
+  let (start, end) = tools_token_at(&ui.form.tools_text, ui.form.caret);
+  let names = ui.form.tool_names();
+  ui.form.tools_pick = if start == end
+    || tool_suggestions(&ui.form.tools_text, ui.form.caret, &names).is_empty()
+  {
+    None
+  } else {
+    Some(0)
+  };
+}
+
+/// The comma separated entry the caret is in: `(start, end)` char indices
+/// of its text, surrounding spaces left out (`start == end` for an empty one).
+fn tools_token_at(text: &str, caret: usize) -> (usize, usize) {
+  let chars: Vec<char> = text.chars().collect();
+  let caret = caret.min(chars.len());
+  let raw_start = chars[..caret].iter().rposition(|c| *c == ',').map_or(0, |i| i + 1);
+  let raw_end = chars[caret..].iter().position(|c| *c == ',').map_or(chars.len(), |i| caret + i);
+  let mut start = raw_start;
+  let mut end = raw_end;
+  while start < end && chars[start].is_whitespace() {
+    start += 1;
+  }
+  while end > start && chars[end - 1].is_whitespace() {
+    end -= 1;
+  }
+  (start, end)
+}
+
+/// The entries of a `tools` text: trimmed, empty ones dropped.
+fn parse_tools_text(text: &str) -> Vec<String> {
+  text
+    .split(',')
+    .map(str::trim)
+    .filter(|t| !t.is_empty())
+    .map(str::to_string)
+    .collect()
+}
+
+/// Tools worth offering for the entry at the caret: those not already listed
+/// in another entry, narrowed to the ones containing what is typed there
+/// (case-insensitive), the ones starting with it first.
+fn tool_suggestions(text: &str, caret: usize, available: &[String]) -> Vec<String> {
+  let (start, end) = tools_token_at(text, caret);
+  let typed: String = text
+    .chars()
+    .skip(start)
+    .take(end - start)
+    .collect::<String>()
+    .to_lowercase();
+  let chars: Vec<char> = text.chars().collect();
+  let before: String = chars[..start.min(chars.len())].iter().collect();
+  let after: String = chars[end.min(chars.len())..].iter().collect();
+  let listed: Vec<String> = parse_tools_text(&before)
+    .into_iter()
+    .chain(parse_tools_text(&after))
+    .map(|t| t.to_lowercase())
+    .collect();
+  let mut starts: Vec<String> = Vec::new();
+  let mut contains: Vec<String> = Vec::new();
+  for name in available {
+    let lower = name.to_lowercase();
+    if listed.contains(&lower) {
+      continue;
+    }
+    if lower.starts_with(&typed) {
+      starts.push(name.clone());
+    } else if lower.contains(&typed) {
+      contains.push(name.clone());
+    }
+  }
+  starts.extend(contains);
+  starts
+}
+
+/// `text` with the entry at the caret replaced by `name`, and where the
+/// caret lands: after a fresh `, ` when the entry was the last one, so the
+/// next tool can be typed straight away, else right after the name.
+fn accept_tool(text: &str, caret: usize, name: &str) -> (String, usize) {
+  let (start, end) = tools_token_at(text, caret);
+  let chars: Vec<char> = text.chars().collect();
+  let before: String = chars[..start.min(chars.len())].iter().collect();
+  let after: String = chars[end.min(chars.len())..].iter().collect();
+  let mut entries = parse_tools_text(&before);
+  entries.push(name.to_string());
+  let rest = parse_tools_text(&after);
+  if rest.is_empty() {
+    let text = format!("{}, ", entries.join(", "));
+    let caret = text.chars().count();
+    (text, caret)
+  } else {
+    let head = entries.join(", ");
+    let caret = head.chars().count();
+    entries.extend(rest);
+    (entries.join(", "), caret)
+  }
+}
+
+/// Every tool an agent may be given, as the form keeps it.
+fn available_tools() -> Vec<(String, String)> {
+  crate::tools::available_tools()
+    .into_iter()
+    .map(|t| (t.name, t.description))
+    .collect()
 }
 
 fn move_cursor(ui: &mut SettingsUi, forward: bool, last: usize) {
+  ui.form.tools_pick = None;
   ui.form.cursor = if forward {
     if ui.form.cursor >= last {
       0
@@ -746,7 +947,7 @@ fn move_cursor(ui: &mut SettingsUi, forward: bool, last: usize) {
 fn place_caret(ui: &mut SettingsUi, forward: bool) {
   ui.form.caret = match ui.form.field() {
     Some(Field::SystemPrompt) if forward => 0,
-    Some(field) => field_text(&ui.form.draft, field).chars().count(),
+    Some(field) => ui.form.text(field).chars().count(),
     None => 0,
   };
 }
@@ -770,7 +971,7 @@ fn insert_char(ui: &mut SettingsUi, c: char) {
   let Some(field) = ui.form.field() else {
     return;
   };
-  let mut text = field_text(&ui.form.draft, field);
+  let mut text = ui.form.text(field);
   if field == Field::Name && text.chars().count() >= NAME_MAX {
     return;
   }
@@ -913,6 +1114,7 @@ impl Field {
       Field::BaseUrl => "Base url",
       Field::Model => "LLM model",
       Field::MemoryModel => "Memory model",
+      Field::Tools => "Tools",
       Field::ApiKey => "Api key",
       Field::WhisperModel => "Whisper model",
       Field::Threshold => "Mic threshold",
@@ -934,6 +1136,7 @@ impl Field {
       Field::BaseUrl => "host and port of a local server, empty for a hosted provider's default",
       Field::Model => "model name as the provider spells it, e.g. llama3.2:3b",
       Field::MemoryModel => "model that extracts memories, on the same provider; empty uses the LLM model",
+      Field::Tools => "type to filter, ↑/↓ pick a tool, TAB or ENTER adds it; a comma separates them",
       Field::ApiKey => "hosted providers only; empty falls back to the provider's env var",
       Field::WhisperModel => "path of the whisper .bin used to transcribe (applies on restart)",
       Field::Threshold => "←/→ how loud you have to be to be heard (LIVE mode)",
@@ -973,6 +1176,11 @@ fn field_text(agent: &AgentSettings, field: Field) -> String {
 }
 
 fn set_field_text(ui: &mut SettingsUi, field: Field, value: String) {
+  if field == Field::Tools {
+    ui.form.draft.tools = parse_tools_text(&value);
+    ui.form.tools_text = value;
+    return;
+  }
   let draft = &mut ui.form.draft;
   match field {
     Field::Name => draft.name = value,
@@ -1739,6 +1947,19 @@ fn form_lines(ui: &SettingsUi, inner: usize, rows: u16) -> (String, Vec<String>,
       for line in prompt_box(&form.draft.system_prompt, caret, focused, value_width) {
         lines.push(format!("{:<width$} {}", "", line, width = label_width));
       }
+    } else if *field == Field::Tools {
+      let caret = if focused { form.caret } else { 0 };
+      lines.push(format!(
+        "{} {}",
+        label,
+        text_box(&form.tools_text, caret, focused, value_width)
+      ));
+      if focused {
+        // its own hint and the suggestion list, instead of the generic hint
+        for line in tools_suggestion_lines(form, value_width) {
+          lines.push(format!("{:<width$} {}", "", line, width = label_width));
+        }
+      }
     } else {
       lines.push(format!(
         "{} {}",
@@ -1759,7 +1980,7 @@ fn form_lines(ui: &SettingsUi, inner: usize, rows: u16) -> (String, Vec<String>,
         )
       ));
     }
-    if focused {
+    if focused && *field != Field::Tools {
       let (hint, hint_color) = model_field_hint(field, &provider, form)
         .unwrap_or_else(|| (field.hint().to_string(), CYAN));
       lines.push(format!(
@@ -1810,6 +2031,92 @@ fn form_lines(ui: &SettingsUi, inner: usize, rows: u16) -> (String, Vec<String>,
     None => "New agent".to_string(),
   };
   (title, visible, footer)
+}
+
+/// What hangs under the focused Tools field: a hint line (red when an entry
+/// names no known tool), then the tools that match the entry at the caret,
+/// the highlighted one marked, scrolled so it stays in view.
+fn tools_suggestion_lines(form: &Form, width: usize) -> Vec<String> {
+  let names = form.tool_names();
+  let suggestions = tool_suggestions(&form.tools_text, form.caret, &names);
+  let (start, end) = tools_token_at(&form.tools_text, form.caret);
+  let typing: String = form.tools_text.chars().skip(start).take(end - start).collect();
+  let mut lines: Vec<String> = Vec::new();
+
+  // a finished entry nobody offers is a typo the save would reject
+  let unknown = parse_tools_text(&form.tools_text).into_iter().find(|entry| {
+    !entry.eq_ignore_ascii_case(&typing) && !names.iter().any(|n| n.eq_ignore_ascii_case(entry))
+  });
+  let provider = form.draft.provider.trim().to_lowercase();
+  lines.push(match unknown {
+    Some(entry) => format!(
+      "{}{}{}",
+      RED,
+      cut(&format!("✗ '{}' is not a tool vtmate knows - pick one from the list", entry), width),
+      OFF
+    ),
+    // anthropic-api / google-api answer without tools for now: say so here
+    // rather than letting the list be filled in for nothing
+    None if !provider.is_empty() && !crate::llm::supports_tool_calling(&provider) => format!(
+      "{}{}{}",
+      RED,
+      cut(&format!("✗ '{}' cannot carry tool calls yet - these tools would be ignored", provider), width),
+      OFF
+    ),
+    None => format!("{}{}{}", CYAN, cut(Field::Tools.hint(), width), OFF),
+  });
+
+  if suggestions.is_empty() {
+    let text = if typing.is_empty() {
+      "every available tool is already listed".to_string()
+    } else {
+      format!("no tool matches '{}'", typing)
+    };
+    lines.push(format!("{}  {}{}", DIM, cut(&text, width.saturating_sub(2)), OFF));
+    return lines;
+  }
+
+  let pick = form.tools_pick.filter(|p| *p < suggestions.len());
+  let first = pick
+    .map_or(0, |p| p.saturating_sub(TOOL_ROWS - 1))
+    .min(suggestions.len().saturating_sub(TOOL_ROWS));
+  let name_width = suggestions
+    .iter()
+    .map(|n| n.chars().count())
+    .max()
+    .unwrap_or(0);
+  for (i, name) in suggestions.iter().enumerate().skip(first).take(TOOL_ROWS) {
+    let description = form
+      .tools_available
+      .iter()
+      .find(|(n, _)| n == name)
+      .map(|(_, d)| d.as_str())
+      .unwrap_or("");
+    let picked = pick == Some(i);
+    let row = format!(
+      "{} {:<name_width$}  {}",
+      if picked { "▸" } else { " " },
+      name,
+      description,
+      name_width = name_width
+    );
+    lines.push(format!(
+      "{}{}{}",
+      if picked { FG } else { DIM },
+      cut(&row, width),
+      OFF
+    ));
+  }
+  let shown_up_to = first + TOOL_ROWS;
+  if suggestions.len() > shown_up_to {
+    lines.push(format!(
+      "{}  … {} more{}",
+      DIM,
+      suggestions.len() - shown_up_to,
+      OFF
+    ));
+  }
+  lines
 }
 
 /// Replaces the Provider/Model fields' static hint with something more
@@ -3233,5 +3540,197 @@ mod memory_screen_tests {
     let (_, lines, _) = memory_lines(&es, 100, 40);
     assert!(lines.iter().any(|l| l.contains("ES NAME")));
     assert!(lines.iter().any(|l| l.contains("creyó")), "first predicate row shows its Spanish wording");
+  }
+}
+
+#[cfg(test)]
+mod tools_field_tests {
+  use super::*;
+
+  fn press(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+  }
+
+  fn names() -> Vec<String> {
+    ["web_fetch", "search", "read_file", "remember"]
+      .iter()
+      .map(|s| s.to_string())
+      .collect()
+  }
+
+  /// A form open on the Tools field, with `text` typed in it and the caret
+  /// at its end.
+  fn ui_on_tools(text: &str) -> SettingsUi {
+    let draft = AgentSettings {
+      name: "a".to_string(),
+      provider: "ollama".to_string(),
+      ..AgentSettings::default()
+    };
+    let cursor = visible_fields(&draft)
+      .iter()
+      .position(|f| *f == Field::Tools)
+      .expect("Tools is always a visible field");
+    let mut ui = SettingsUi {
+      open: true,
+      screen: Screen::Form,
+      form: Form {
+        editing: None,
+        original: draft.clone(),
+        draft,
+        cursor,
+        caret: text.chars().count(),
+        tools_text: text.to_string(),
+        tools_available: names()
+          .into_iter()
+          .map(|n| (n.clone(), format!("does {}", n)))
+          .collect(),
+        ..Form::default()
+      },
+      ..SettingsUi::default()
+    };
+    set_field_text(&mut ui, Field::Tools, text.to_string());
+    ui.form.caret = text.chars().count();
+    after_tools_edit(&mut ui);
+    ui
+  }
+
+  #[test]
+  fn token_at_caret_ignores_surrounding_spaces_and_other_entries() {
+    assert_eq!(tools_token_at("", 0), (0, 0));
+    assert_eq!(tools_token_at("web_fetch", 3), (0, 9));
+    assert_eq!(tools_token_at("web_fetch, sea", 14), (11, 14));
+    assert_eq!(tools_token_at("web_fetch, ", 11), (11, 11));
+    assert_eq!(tools_token_at("a ,  b  , c", 5), (5, 6));
+  }
+
+  #[test]
+  fn entries_are_trimmed_and_empties_dropped() {
+    assert_eq!(parse_tools_text(" web_fetch, , search ,"), vec!["web_fetch", "search"]);
+    assert!(parse_tools_text(" , ").is_empty());
+  }
+
+  #[test]
+  fn suggestions_filter_on_the_entry_at_the_caret_and_skip_listed_tools() {
+    let all = names();
+    // nothing typed: everything not yet listed, in catalogue order
+    assert_eq!(tool_suggestions("", 0, &all), all);
+    assert_eq!(
+      tool_suggestions("web_fetch, ", 11, &all),
+      vec!["search", "read_file", "remember"]
+    );
+    // prefix matches come before plain substring matches, case-insensitive
+    assert_eq!(tool_suggestions("RE", 2, &all), vec!["read_file", "remember"]);
+    assert_eq!(tool_suggestions("ea", 2, &all), vec!["search", "read_file"]);
+    // the entry being edited is not counted as already listed
+    assert_eq!(tool_suggestions("search", 6, &all), vec!["search"]);
+    assert!(tool_suggestions("zzz", 3, &all).is_empty());
+  }
+
+  #[test]
+  fn accepting_replaces_the_entry_and_readies_the_next_one() {
+    assert_eq!(accept_tool("we", 2, "web_fetch"), ("web_fetch, ".to_string(), 11));
+    assert_eq!(
+      accept_tool("web_fetch, sea", 14, "search"),
+      ("web_fetch, search, ".to_string(), 19)
+    );
+    // in the middle of the list the rest stays, caret right after the name
+    assert_eq!(
+      accept_tool("web_fetch, sea, remember", 14, "search"),
+      ("web_fetch, search, remember".to_string(), 17)
+    );
+  }
+
+  #[test]
+  fn typing_highlights_the_best_match_and_tab_takes_it() {
+    let mut ui = ui_on_tools("");
+    assert_eq!(ui.form.tools_pick, None, "an empty entry highlights nothing");
+    form_key(&mut ui, &press(KeyCode::Char('w')));
+    form_key(&mut ui, &press(KeyCode::Char('e')));
+    assert_eq!(ui.form.tools_text, "we");
+    assert_eq!(ui.form.tools_pick, Some(0));
+    form_key(&mut ui, &press(KeyCode::Tab));
+    assert_eq!(ui.form.tools_text, "web_fetch, ");
+    assert_eq!(ui.form.draft.tools, vec!["web_fetch"]);
+    assert_eq!(ui.form.caret, 11);
+    assert_eq!(ui.form.tools_pick, None);
+    // still on the Tools field: TAB added a tool, it did not move on
+    assert_eq!(ui.form.field(), Some(Field::Tools));
+  }
+
+  #[test]
+  fn arrows_walk_the_list_and_enter_takes_the_highlighted_tool() {
+    let mut ui = ui_on_tools("web_fetch, ");
+    form_key(&mut ui, &press(KeyCode::Down));
+    assert_eq!(ui.form.tools_pick, Some(0));
+    form_key(&mut ui, &press(KeyCode::Down));
+    assert_eq!(ui.form.tools_pick, Some(1));
+    form_key(&mut ui, &press(KeyCode::Up));
+    form_key(&mut ui, &press(KeyCode::Up));
+    assert_eq!(ui.form.tools_pick, None, "↑ from the first row returns to the input");
+    form_key(&mut ui, &press(KeyCode::Down));
+    form_key(&mut ui, &press(KeyCode::Down));
+    form_key(&mut ui, &press(KeyCode::Enter));
+    assert_eq!(ui.form.draft.tools, vec!["web_fetch", "read_file"]);
+    assert_eq!(ui.form.tools_text, "web_fetch, read_file, ");
+  }
+
+  #[test]
+  fn with_nothing_highlighted_tab_and_arrows_leave_the_field() {
+    let mut ui = ui_on_tools("web_fetch, ");
+    let tools_cursor = ui.form.cursor;
+    form_key(&mut ui, &press(KeyCode::Tab));
+    assert_eq!(ui.form.cursor, tools_cursor + 1);
+    let mut ui = ui_on_tools("web_fetch, ");
+    form_key(&mut ui, &press(KeyCode::Up));
+    assert_eq!(ui.form.cursor, tools_cursor - 1);
+    // ↓ past the last row moves on too
+    let mut ui = ui_on_tools("web_fetch, search, read_file, ");
+    form_key(&mut ui, &press(KeyCode::Down)); // remember, the only row left
+    assert_eq!(ui.form.tools_pick, Some(0));
+    form_key(&mut ui, &press(KeyCode::Down));
+    assert_eq!(ui.form.cursor, tools_cursor + 1);
+    assert_eq!(ui.form.tools_pick, None);
+  }
+
+  #[test]
+  fn typing_a_comma_or_deleting_keeps_text_and_draft_in_step() {
+    let mut ui = ui_on_tools("web_fetch");
+    form_key(&mut ui, &press(KeyCode::Char(',')));
+    assert_eq!(ui.form.tools_text, "web_fetch,", "a comma just typed is kept");
+    assert_eq!(ui.form.draft.tools, vec!["web_fetch"]);
+    form_key(&mut ui, &press(KeyCode::Backspace));
+    form_key(&mut ui, &press(KeyCode::Backspace));
+    assert_eq!(ui.form.tools_text, "web_fetc");
+    assert_eq!(ui.form.draft.tools, vec!["web_fetc"]);
+    assert_eq!(ui.form.tools_pick, Some(0), "still matches web_fetch");
+  }
+
+  #[test]
+  fn the_list_marks_the_pick_and_flags_unknown_entries() {
+    let mut ui = ui_on_tools("web_fetch, ");
+    form_key(&mut ui, &press(KeyCode::Down));
+    let lines = tools_suggestion_lines(&ui.form, 70);
+    assert!(lines[0].contains("type to filter"), "hint first: {}", lines[0]);
+    assert!(lines[1].contains("▸ search") && lines[1].contains("does search"));
+    assert!(lines[2].contains("  read_file") && !lines[2].contains('▸'));
+    assert!(!lines.iter().any(|l| l.contains("web_fetch")), "listed tools are not offered");
+
+    let ui = ui_on_tools("web_fetsh, ");
+    let lines = tools_suggestion_lines(&ui.form, 70);
+    assert!(lines[0].contains(RED) && lines[0].contains("'web_fetsh' is not a tool"));
+
+    // the entry being typed is not flagged while it is still being typed
+    let ui = ui_on_tools("web_fetch, sea");
+    let lines = tools_suggestion_lines(&ui.form, 70);
+    assert!(lines[0].contains(CYAN));
+    assert!(lines[1].contains("▸ search"));
+  }
+
+  #[test]
+  fn a_provider_without_tool_calls_is_called_out() {
+    let mut ui = ui_on_tools("");
+    ui.form.draft.provider = "anthropic-api".to_string();
+    let lines = tools_suggestion_lines(&ui.form, 90);
+    assert!(lines[0].contains("cannot carry tool calls"), "{}", lines[0]);
   }
 }

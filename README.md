@@ -126,11 +126,13 @@ Create a JSON file in `~/.vtmate/tools/http_requests/` with this structure:
 
 The `tool_definition` provides the JSON schema for the LLM tool call. The `tool_http_handler` translates the LLM's call into an actual HTTP request — values can reference call arguments with `PICK_FROM['key']` template syntax. Parameters with a `default` are optional; all others are required.
 
-To enable a tool for an agent, add its name to the `tools` setting of that `[agent]` in `~/.vtmate/agents`:
+To enable tools for an agent, press `Control+S` while vtmate is running, open the agent and fill in its **Tools** field: the tools you have not picked yet are listed under the input with a one-line description each, typing narrows them down, `↑`/`↓` move along the list and `TAB` or `ENTER` add the highlighted one (with nothing highlighted they move to the next field, as everywhere else). The field is the same comma-separated list that ends up in the agents file, so you can also type or paste names straight in; an entry that names no known tool is flagged in red there and refused by Save. In `~/.vtmate/agents` it is the `tools` setting of the `[agent]`:
 
 ```ini
 tools = web_fetch, bash_command, search, get_weather
 ```
+
+Your own HTTP request tools (below) appear in the list by the name of their definition. `anthropic-api` and `google-api` cannot carry tool calls yet; the field says so for an agent on one of them.
 
 ## Memory
 

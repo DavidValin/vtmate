@@ -1910,14 +1910,10 @@ pub fn try_load_settings(
       Err(e) => prompt_ref_errors.push(format!("Agent {}: {}", agent.name, e)),
     }
 
+    // `validate_agent` covers the tools too, so the settings popup's Save
+    // reports an unknown one the same way the loader does
     for problem in validate_agent(&agent) {
       errors.push(format!("Agent {}: {}", agent.name, problem));
-    }
-
-    if let Err(e) =
-      validate_tools(&agent.tools).map_err(|e: std::io::Error| -> Error { Error::new(e) })
-    {
-      errors.push(format!("Agent {}: {}", agent.name, e));
     }
 
     agents.push(agent);
@@ -2206,8 +2202,9 @@ pub fn system_prompt_block_name(raw_value: &str) -> Option<String> {
 /// (empty when the agent is good). The settings popup runs the same ones
 /// before it writes the file, so what it accepts is what vtmate can load.
 pub fn validate_agent(agent: &AgentSettings) -> Vec<String> {
-  let checks: [Result<(), std::io::Error>; 12] = [
+  let checks: [Result<(), std::io::Error>; 13] = [
     validate_agent_name(&agent.name).map(|_| ()),
+    validate_tools(&agent.tools),
     validate_provider(&agent.provider),
     validate_model(&agent.model),
     validate_baseurl(&agent.baseurl, &agent.provider),
