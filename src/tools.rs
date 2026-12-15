@@ -169,6 +169,16 @@ pub fn handle_tool_call(
   }
 }
 
+/// `handle_tool_call` for calls the app makes on its own in the background
+/// (memory extraction): a failure is the model's slip, not an application
+/// error, so it is returned to the caller as `Err` and not printed to the user.
+pub fn handle_tool_call_quiet(
+  call_json: &str,
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+  crate::log::log("debug", &format!("handling background tool: {}", call_json));
+  try_handle_tool_call(call_json)
+}
+
 fn try_handle_tool_call(
   call_json: &str,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {

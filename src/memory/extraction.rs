@@ -119,9 +119,14 @@ pub fn spawn(
         let call = crate::conversation::normalize_tool_call(tc, 1, 0);
         let payload =
           serde_json::json!({ "name": call.name, "arguments": call.arguments }).to_string();
-        match crate::tools::handle_tool_call(&payload) {
+        // A rejected call (empty object, a question as subject...) is the model's
+        // slip on a background task: noted in the debug log, never shown as an error.
+        match crate::tools::handle_tool_call_quiet(&payload) {
           Ok(result) => crate::log::log("debug", &format!("memory extraction: {result}")),
-          Err(e) => crate::log::log("warning", &format!("memory extraction tool failed: {e}")),
+          Err(e) => crate::log::log(
+            "debug",
+            &format!("memory extraction: {} call not stored: {e}", call.name),
+          ),
         }
       };
       if let Err(e) = crate::llm::llama_server_stream_response_into(
@@ -195,14 +200,22 @@ pub fn messages(history_tail: &[ChatMessage], language: &str) -> Option<Vec<Chat
      Each fact is subject / predicate / object. The subject is the person or thing the fact is \
      about: the user themselves when they talk about themselves (their name if they have said \
      it, otherwise the word \"user\"), never a verb or a piece of the sentence. The object is \
-     the value of the fact and is never empty. Write subject and object in {}. The predicate \
-     MUST be exactly one of these, and nothing else: {}. For a plain fact about someone use a \
-     state predicate such as \"is\", \"has\", \"likes\", \"lives in\" or \"works at\".\n\
+     the value of the fact and carries ALL the detail the user gave: the place, the thing, the \
+     amount, and every qualifier (cheap, next summer, with Ana, for work). Never shorten it to \
+     one generic word: not \"trip\" but \"a cheap trip to the Canary Islands\". A message with \
+     several distinct pieces of information yields several facts. Write subject and object in \
+     {}. The predicate MUST be exactly one of these, and nothing else: {}. Choose the one that \
+     says what the user did or feels: \"wanted\" for wishes and plans (\"I want to visit\", \"I \
+     would like\"), \"planned\" for decided plans, \"likes\" / \"prefers\" for tastes, \"is\" / \
+     \"has\" / \"lives in\" / \"works at\" for plain facts about someone; \"knows\" only when \
+     the user says they know someone or something.\n\
      \n\
-     Examples. \"I moved to Madrid last year\" -> store_memory(subject \"user\", predicate \
-     \"lives in\", object \"Madrid\"). \"My sister Ana is a nurse\" -> store_memory(\"Ana\", \
-     \"works as\", \"nurse\"). \"Do you know the Canary Islands?\" -> no tool call. \"Can you \
-     recommend a book?\" -> no tool call.\n\
+     Examples. \"I want to plan a trip to the Canary Islands, I would like it to be cheap\" -> \
+     store_memory(subject \"user\", predicate \"wanted\", object \"a cheap trip to the Canary \
+     Islands\") and store_memory(\"user\", \"prefers\", \"cheap travel\"). \"I moved to Madrid \
+     last year\" -> store_memory(\"user\", \"lives in\", \"Madrid\"). \"My sister Ana is a \
+     nurse\" -> store_memory(\"Ana\", \"works as\", \"nurse\"). \"Do you know the Canary \
+     Islands?\" -> no tool call. \"Can you recommend a book?\" -> no tool call.\n\
      \n\
      If the user says a previously known fact is wrong, outdated or should be forgotten, call \
      forget_memory with its subject (and predicate and object when known). Do not answer in \

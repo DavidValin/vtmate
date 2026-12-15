@@ -57,13 +57,20 @@ impl Tool for StoreMemoryTool {
     // Models hand back numbers, booleans or short lists where a string was
     // asked for ("object": 30, "object": ["tea", "coffee"]): all of those are
     // text to us. Only a missing, null or empty value is an error.
-    let subject = arg_text(tool_call_args.get("subject"))
+    // Models sometimes rename a field ("value" for the object, "who" for the
+    // subject): the obvious aliases are accepted before giving up.
+    let first_present = |keys: &[&str]| {
+      keys
+        .iter()
+        .find_map(|k| arg_text(tool_call_args.get(*k)))
+    };
+    let subject = first_present(&["subject", "who", "person", "entity", "name"])
       .ok_or("Missing or empty 'subject': the person or thing the fact is about")?;
     let subject = subject.as_str();
-    let predicate_name = arg_text(tool_call_args.get("predicate"))
+    let predicate_name = first_present(&["predicate", "relation", "verb"])
       .ok_or("Missing or empty 'predicate': pick one of the allowed values")?;
     let predicate_name = predicate_name.as_str();
-    let object = arg_text(tool_call_args.get("object")).ok_or(
+    let object = first_present(&["object", "value", "target", "detail", "what", "content"]).ok_or(
       "Missing or empty 'object': the value of the fact (what is liked, where, who...), never leave it out",
     )?;
     let object = object.as_str();
