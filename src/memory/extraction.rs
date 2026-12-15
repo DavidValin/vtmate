@@ -269,7 +269,6 @@ pub fn messages(history_tail: &[ChatMessage], language: &str) -> Option<Vec<Chat
     guide.event_under,
     guide.states
   );
-  );
   Some(vec![
     ChatMessage {
       role: "system".to_string(),
