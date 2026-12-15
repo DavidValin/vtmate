@@ -1256,7 +1256,7 @@ pub async fn model_supports_tools(model: &str, provider: &str, base_url: &str) -
     .unwrap_or_else(|p| p.into_inner())
     .insert(key, supported);
   crate::log::log(
-    "info",
+    "debug",
     &format!("Model '{model}' on ollama supports tools: {supported}"),
   );
   supported

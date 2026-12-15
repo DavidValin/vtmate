@@ -108,7 +108,7 @@ pub fn spawn(
         }
         let yes = answer_is_yes(&answer);
         crate::log::log(
-          "info",
+          "debug",
           &format!(
             "memory: pre-check {} for the last message (model said: {:?})",
             if yes { "passed" } else { "found no fact to remember" },
@@ -119,22 +119,27 @@ pub fn spawn(
           return;
         }
       }
+      crate::log::log(
+        "debug",
+        &format!("memory: extracting from the user's message #{user_idx} with {}", target.model),
+      );
+      let mut calls = 0usize;
+      let mut applied: Vec<String> = Vec::new();
+      let mut refused: Vec<String> = Vec::new();
       let mut on_piece = |_: &str| {};
       let mut on_tool_call = |tc: &serde_json::Value| {
+        calls += 1;
         let call = crate::conversation::normalize_tool_call(tc, 1, 0);
         let payload =
           serde_json::json!({ "name": call.name, "arguments": call.arguments }).to_string();
         // A rejected call (empty object, a question as subject...) is the model's
-        // slip on a background task: noted in the debug log, never shown as an error.
+        // slip on a background task: it goes to the log, never to the user as an error.
         match crate::tools::handle_tool_call_quiet(&payload) {
-          Ok(result) => crate::log::log("debug", &format!("memory extraction: {result}")),
-          Err(e) => crate::log::log(
-            "debug",
-            &format!("memory extraction: {} call not stored: {e}", call.name),
-          ),
+          Ok(result) => applied.push(result),
+          Err(e) => refused.push(format!("{} ({}): {e}", call.name, call.arguments)),
         }
       };
-      if let Err(e) = crate::llm::llama_server_stream_response_into(
+      let result = crate::llm::llama_server_stream_response_into(
         &messages,
         &target,
         interrupt_counter,
@@ -146,9 +151,21 @@ pub fn spawn(
         None,
         false,
       )
-      .await
-      {
-        crate::log::log("error", &format!("memory extraction call failed: {e}"));
+      .await;
+      match result {
+        Err(e) => crate::log::log("error", &format!("memory extraction call failed: {e}")),
+        Ok(()) => {
+          let mut summary = format!(
+            "memory: extraction of message #{user_idx} done: {calls} tool call(s), {} applied, {} refused",
+            applied.len(),
+            refused.len()
+          );
+          for line in applied.iter().chain(refused.iter()) {
+            summary.push_str("\n  ");
+            summary.push_str(line);
+          }
+          crate::log::log("debug", &summary);
+        }
       }
     });
   });

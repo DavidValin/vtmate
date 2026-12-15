@@ -78,8 +78,9 @@ transcript goes to the model once more with no tools and the question "does
 the LAST message state a fact worth remembering?"; only a reply starting with
 yes (`answer_is_yes`: the first yes/no word anywhere in the reply, a few
 languages, markdown and `<think>` blocks ignored) leads to extraction. A
-failed pre-check skips the message; the verdict is logged at info level
-(`-v`).
+failed pre-check skips the message. The pre-check verdict, the extraction
+start and a per-message summary (calls made, applied, refused with reasons)
+are debug log lines, visible with `-v`.
 
 Modes: extraction starts when the user message is recorded, in conversation
 and debate mode alike, and runs alongside the reply; its "Memory saved" notice

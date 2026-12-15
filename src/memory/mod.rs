@@ -335,6 +335,10 @@ impl Memory {
     }
     self.units.insert(id_key(id), bincode::serialize(&existing)?)?;
     self.db.flush()?;
+    notify_ui(format!(
+      "🧠 Memory refreshed: {} {} {}",
+      existing.subject, existing.predicate.name, existing.object
+    ));
     Ok(Stored::Refreshed { id, before })
   }
 
@@ -1033,7 +1037,7 @@ pub fn resolve_predicate(
     .ok_or_else(|| anyhow::anyhow!("no predicates configured"))?;
   let (canonical, name, _) = &localized[best_idx];
   crate::log::log(
-    "info",
+    "debug",
     &format!(
       "memory: predicate '{wanted}' is not configured, using the closest one '{name}' ({canonical}, distance {best_dist:.3})"
     ),
