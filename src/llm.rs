@@ -22,9 +22,11 @@ use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock, atomic::AtomicU64};
 use std::time::Duration;
 
-/// Whether the connected model/server was detected to support tool calling
-/// (see `supports_tool_calls`). Tool schemas are only sent to the LLM when this is true.
-pub static TOOLS_SUPPORTED: OnceLock<bool> = OnceLock::new();
+/// Cached answers of `model_supports_tools`, keyed by provider, host and model
+/// (agents differ, and a debate runs several). Only filled once a probe
+/// succeeded, so a server that was unreachable is asked again on the next call.
+static MODEL_SUPPORTS_TOOLS: OnceLock<std::sync::Mutex<std::collections::HashMap<String, bool>>> =
+  OnceLock::new();
 
 /// Providers served by a user supplied host through an OpenAI-compatible
 /// endpoint - `openai-compatible-api` is the general case: any server or
@@ -531,6 +533,47 @@ mod tests {
   }
 
   #[test]
+  fn tool_endpoints_per_provider() {
+    let t = |provider: &str, baseurl: &str| LlmTarget {
+      provider: provider.into(),
+      baseurl: baseurl.into(),
+      model: "m".into(),
+      api_key: String::new(),
+    };
+    let ollama = tool_endpoints(&t("ollama", "127.0.0.1:11434")).unwrap();
+    assert_eq!(ollama[0].0, "http://127.0.0.1:11434/v1/chat/completions");
+    assert_eq!(ollama[1], ("http://127.0.0.1:11434/api/chat".to_string(), ApiKind::OllamaChat));
+    let llama = tool_endpoints(&t("llama-server", "https://box.local:8080/")).unwrap();
+    assert_eq!(llama[0].0, "https://box.local:8080/v1/chat/completions");
+    let compat = tool_endpoints(&t("openai-compatible-api", "http://lm:1234/v1")).unwrap();
+    assert_eq!(compat, vec![("http://lm:1234/v1/chat/completions".to_string(), ApiKind::OaiChat)]);
+    let compat2 = tool_endpoints(&t("openai-compatible-api", "http://lm:1234")).unwrap();
+    assert_eq!(compat2[0].0, "http://lm:1234/v1/chat/completions");
+    assert!(tool_endpoints(&t("openai-compatible-api", "")).is_err());
+    for (p, url) in [
+      ("openai-api", "https://api.openai.com/v1/chat/completions"),
+      ("openai", "https://api.openai.com/v1/chat/completions"),
+      ("groq-api", "https://api.groq.com/openai/v1/chat/completions"),
+      ("mistral-api", "https://api.mistral.ai/v1/chat/completions"),
+      ("deepseek-api", "https://api.deepseek.com/chat/completions"),
+    ] {
+      assert_eq!(tool_endpoints(&t(p, "")).unwrap(), vec![(url.to_string(), ApiKind::OaiChat)], "{p}");
+    }
+    assert!(tool_endpoints(&t("anthropic-api", "")).is_err());
+    assert!(tool_endpoints(&t("nope", "")).is_err());
+  }
+
+  #[test]
+  fn tool_calling_support_per_provider() {
+    for p in ["ollama", "llama-server", "openai-compatible-api", "openai-api", "groq-api", "mistral-api", "deepseek-api", "claude-cli", "codex-cli"] {
+      assert!(supports_tool_calling(p), "{p}");
+    }
+    for p in ["anthropic-api", "google-api", "unknown"] {
+      assert!(!supports_tool_calling(p), "{p}");
+    }
+  }
+
+  #[test]
   fn cloud_provider_without_key_is_an_error() {
     for provider in ["anthropic-api", "anthropic"] {
       let target = LlmTarget {
@@ -666,14 +709,101 @@ mod tests {
   }
 }
 
-/// Stream response from Llama/Ollama endpoints, fallback if one fails, and mid-stream cancellation support.
-/// When `include_tools` is true, the LLM may return tool_calls which are delivered via `on_tool_call`.
-/// Reasoning tokens (from models like Gemma 4) are delivered via `on_reasoning`.
+/// Wire dialect of a chat endpoint the tool-capable path talks to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApiKind {
+  /// OpenAI chat completions: local servers and every hosted provider below.
+  OaiChat,
+  /// Ollama's native `/api/chat`.
+  OllamaChat,
+}
+
+/// Chat-completions endpoint of a hosted provider that speaks the OpenAI
+/// protocol, by the `llm` crate backend name. Anthropic and Google have their
+/// own protocols and are not reachable through this path.
+fn cloud_chat_endpoint(backend: &str) -> Option<&'static str> {
+  match backend {
+    "openai" => Some("https://api.openai.com/v1/chat/completions"),
+    "groq" => Some("https://api.groq.com/openai/v1/chat/completions"),
+    "mistral" => Some("https://api.mistral.ai/v1/chat/completions"),
+    "deepseek" => Some("https://api.deepseek.com/chat/completions"),
+    "openrouter" => Some("https://openrouter.ai/api/v1/chat/completions"),
+    "xai" => Some("https://api.x.ai/v1/chat/completions"),
+    _ => None,
+  }
+}
+
+/// Whether replies for `provider` can carry tool calls: the local servers and
+/// the OpenAI-protocol hosted providers over HTTP, and every cli provider
+/// through the text protocol in `llm_cli` (`<tool_call>` blocks).
+pub fn supports_tool_calling(provider: &str) -> bool {
+  let p = provider.trim().to_lowercase();
+  if is_local_provider(&p) || crate::llm_cli::is_cli_provider(&p) {
+    return true;
+  }
+  is_cloud_provider(&p) && cloud_chat_endpoint(cloud_backend_name(&p)).is_some()
+}
+
+/// `host` with a scheme: the given one when present, else plain http (local
+/// servers), and no trailing slash.
+fn with_scheme(host: &str) -> String {
+  let host = host.trim().trim_end_matches('/');
+  if host.starts_with("http://") || host.starts_with("https://") {
+    host.to_string()
+  } else {
+    format!("http://{}", host)
+  }
+}
+
+/// The endpoints to try for `target`, in order, with their dialect.
+fn tool_endpoints(target: &LlmTarget) -> Result<Vec<(String, ApiKind)>, String> {
+  let provider = target.provider.trim().to_lowercase();
+  let base = with_scheme(&target.baseurl);
+  Ok(match provider.as_str() {
+    "llama-server" => vec![
+      (format!("{}/v1/chat/completions", base), ApiKind::OaiChat),
+      (format!("{}/api/chat", base), ApiKind::OaiChat),
+    ],
+    "ollama" => vec![
+      (format!("{}/v1/chat/completions", base), ApiKind::OaiChat),
+      (format!("{}/api/chat", base), ApiKind::OllamaChat),
+    ],
+    "openai-compatible-api" => {
+      if target.baseurl.trim().is_empty() {
+        return Err("openai-compatible-api needs a baseurl".to_string());
+      }
+      // A baseurl given with or without the `/v1` suffix both work.
+      let url = if base.ends_with("/v1") {
+        format!("{}/chat/completions", base)
+      } else {
+        format!("{}/v1/chat/completions", base)
+      };
+      vec![(url, ApiKind::OaiChat)]
+    }
+    _ if is_cloud_provider(&provider) => match cloud_chat_endpoint(cloud_backend_name(&provider)) {
+      Some(url) => vec![(url.to_string(), ApiKind::OaiChat)],
+      None => {
+        return Err(format!(
+          "tool calling is not supported for provider '{}' yet (supported: {}, {}, and the cli providers)",
+          provider,
+          LOCAL_PROVIDERS.join(", "),
+          ["openai-api", "groq-api", "mistral-api", "deepseek-api", "openrouter-api", "xai-api"].join(", ")
+        ));
+      }
+    },
+    _ => return Err(format!("unknown provider '{}'", provider)),
+  })
+}
+
+/// Stream one assistant turn that may carry tool calls. Local servers
+/// (ollama, llama-server, openai-compatible-api) and the OpenAI-protocol
+/// hosted providers go over HTTP with `tools` schemas; cli providers go
+/// through `llm_cli::stream_cli_response_with_tools`. Text arrives in
+/// `on_piece`, complete tool calls (OpenAI shape) in `on_tool_call`,
+/// reasoning tokens in `on_reasoning`.
 pub async fn llama_server_stream_response_into(
   messages: &Vec<crate::conversation::ChatMessage>,
-  llama_host: &str,
-  llama_model: &str,
-  server_type: &str,
+  target: &LlmTarget,
   interrupt_counter: Arc<AtomicU64>,
   expected_interrupt: u64,
   on_piece: &mut dyn FnMut(&str),
@@ -683,8 +813,6 @@ pub async fn llama_server_stream_response_into(
   mut on_reasoning: Option<&mut dyn FnMut(&str)>,
   think: bool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-  // Only send tool schemas once the connected model/server is known to support them.
-  let include_tools = include_tools && TOOLS_SUPPORTED.get().copied().unwrap_or(false);
   crate::log::log(
     "debug",
     &format!(
@@ -692,10 +820,35 @@ pub async fn llama_server_stream_response_into(
       include_tools, tools
     ),
   );
-  #[derive(Clone, Copy, Debug)]
-  enum ApiKind {
-    OaiChat,
-    OllamaChat,
+  let provider = target.provider.trim().to_lowercase();
+  if crate::llm_cli::is_cli_provider(&provider) {
+    let tools: &[String] = if include_tools { tools } else { &[] };
+    return crate::llm_cli::stream_cli_response_with_tools(
+      messages,
+      target,
+      interrupt_counter,
+      expected_interrupt,
+      on_piece,
+      tools,
+      on_tool_call,
+    )
+    .await;
+  }
+  let llama_model = target.model.trim();
+  // llama-server / ollama take thinking switches that hosted APIs reject as
+  // unknown fields.
+  let local_engine = matches!(provider.as_str(), "ollama" | "llama-server");
+  let hosted = is_cloud_provider(&provider);
+  let api_key = resolve_api_key(&provider, &target.api_key);
+  if hosted && api_key.is_none() {
+    return Err(
+      format!(
+        "provider '{}' needs an api key: set api_key in the agent or the {} environment variable",
+        provider,
+        api_key_env_var(&provider).unwrap_or("provider's")
+      )
+      .into(),
+    );
   }
 
   /// Accumulates one streamed tool call across SSE chunks, keyed by `index`.
@@ -754,7 +907,11 @@ pub async fn llama_server_stream_response_into(
 
   /// Serialize one chat message for the wire, including tool calls on assistant turns
   /// and the call id on `tool` results.
-  fn message_to_json(m: &crate::conversation::ChatMessage, kind: ApiKind) -> serde_json::Value {
+  fn message_to_json(
+    m: &crate::conversation::ChatMessage,
+    kind: ApiKind,
+    hosted: bool,
+  ) -> serde_json::Value {
     let mut obj = json!({ "role": m.role, "content": m.content });
     if let Some(calls) = m.tool_calls.as_ref().filter(|c| !c.is_empty()) {
       let calls: Vec<serde_json::Value> = calls
@@ -791,6 +948,9 @@ pub async fn llama_server_stream_response_into(
       }
       if let Some(name) = &m.tool_name {
         match kind {
+          // Hosted OpenAI-protocol APIs validate message fields strictly and
+          // know no `name` on a tool result; local servers accept it.
+          ApiKind::OaiChat if hosted => {}
           ApiKind::OaiChat => obj["name"] = json!(name),
           ApiKind::OllamaChat => obj["tool_name"] = json!(name),
         }
@@ -810,34 +970,8 @@ pub async fn llama_server_stream_response_into(
     )
   }
 
-  fn candidates(host: &str, server_type: &str) -> Vec<(String, ApiKind)> {
-    let base = host
-      .trim_start_matches("http://")
-      .trim_start_matches("https://")
-      .trim_end_matches('/');
-    let mut out = Vec::new();
-    match server_type {
-      "llama-server" => {
-        out.push((
-          format!("http://{}/v1/chat/completions", base),
-          ApiKind::OaiChat,
-        ));
-        out.push((format!("http://{}/api/chat", base), ApiKind::OaiChat));
-      }
-      "ollama" => {
-        out.push((
-          format!("http://{}/v1/chat/completions", base),
-          ApiKind::OaiChat,
-        ));
-        out.push((format!("http://{}/api/chat", base), ApiKind::OllamaChat));
-      }
-      _ => {}
-    }
-    out
-  }
-
   let client = reqwest::Client::new();
-  let tries = candidates(llama_host, server_type);
+  let tries = tool_endpoints(target)?;
   let mut last_err: Option<String> = None;
 
   for (url, kind) in tries {
@@ -863,19 +997,30 @@ pub async fn llama_server_stream_response_into(
           .collect::<Vec<_>>())
       ),
     );
-    let payload = json!({
-      "model": llama_model,
-      "messages": messages.iter().map(|m| message_to_json(m, kind)).collect::<Vec<_>>(),
-      "think": think,
-      "stream": true,
-      "tools": tools_payload,
-      "tool_choice": if include_tools { Some("auto") } else { None::<&str> },
-      "parallel_tool_calls": if include_tools { Some(false) } else { None::<bool> },
-      "options": {
-        "think": think
-      },
-    });
-    let req = client.post(&url).json(&payload);
+    // Only the keys each dialect knows: hosted APIs reject unknown fields and
+    // explicit nulls, so nothing is sent as `null`.
+    let mut payload = serde_json::Map::new();
+    payload.insert("model".into(), json!(llama_model));
+    payload.insert(
+      "messages".into(),
+      json!(messages.iter().map(|m| message_to_json(m, kind, hosted)).collect::<Vec<_>>()),
+    );
+    payload.insert("stream".into(), json!(true));
+    if let Some(schemas) = &tools_payload {
+      payload.insert("tools".into(), json!(schemas));
+      payload.insert("tool_choice".into(), json!("auto"));
+    }
+    if local_engine {
+      if tools_payload.is_some() {
+        payload.insert("parallel_tool_calls".into(), json!(false));
+      }
+      payload.insert("think".into(), json!(think));
+      payload.insert("options".into(), json!({ "think": think }));
+    }
+    let mut req = client.post(&url).json(&payload);
+    if let Some(key) = &api_key {
+      req = req.bearer_auth(key);
+    }
 
     let resp = match tokio::time::timeout(std::time::Duration::from_secs(120), req.send()).await {
       Ok(Ok(r)) => r,
@@ -1004,11 +1149,14 @@ pub async fn llama_server_stream_response_into(
                             on_piece(content);
                           }
                         }
-                        // Extract reasoning tokens (Gemma 4, DeepSeek, etc.)
-                        if let Some(reasoning) = delta.get("reasoning").and_then(|r| r.as_str()) {
-                          if !reasoning.is_empty() {
-                            if let Some(ref mut cb) = on_reasoning {
-                              cb(reasoning);
+                        // Extract reasoning tokens: `reasoning` (Gemma 4 on ollama,
+                        // openrouter) or `reasoning_content` (DeepSeek, llama-server).
+                        for key in ["reasoning", "reasoning_content"] {
+                          if let Some(reasoning) = delta.get(key).and_then(|r| r.as_str()) {
+                            if !reasoning.is_empty() {
+                              if let Some(ref mut cb) = on_reasoning {
+                                cb(reasoning);
+                              }
                             }
                           }
                         }
@@ -1074,84 +1222,66 @@ pub async fn llama_server_stream_response_into(
   )
 }
 
-/// Probe whether the connected model/server supports tool calling, so callers can decide
-/// whether to send tool schemas at all (some servers/models error or silently ignore them).
-pub async fn supports_tool_calls(
+/// Whether the configured model can take tool schemas. Used only by calls the app
+/// fires on its own (memory extraction); tools the user listed in settings are always
+/// sent, exactly as before.
+///
+/// Ollama is the one provider that may run a model without tool support while still
+/// accepting the request, so it is asked through `/api/show`. The answer is cached once
+/// the probe succeeds; a failed probe (server down, model missing) returns `false`
+/// without caching, so the next call asks again. Every other provider is assumed to
+/// support tools.
+pub async fn model_supports_tools(model: &str, provider: &str, base_url: &str) -> bool {
+  let provider = provider.trim().to_lowercase();
+  if provider != "ollama" {
+    return true;
+  }
+  let cache = MODEL_SUPPORTS_TOOLS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+  let key = format!("{}|{}|{}", provider, base_url.trim(), model.trim());
+  if let Some(cached) = cache.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
+    return *cached;
+  }
+  let supported = match ollama_model_supports_tools(model, base_url).await {
+    Ok(supported) => supported,
+    Err(e) => {
+      crate::log::log(
+        "warning",
+        &format!("could not check tool support of '{model}' on ollama, retrying later: {e}"),
+      );
+      return false;
+    }
+  };
+  cache
+    .lock()
+    .unwrap_or_else(|p| p.into_inner())
+    .insert(key, supported);
+  crate::log::log(
+    "info",
+    &format!("Model '{model}' on ollama supports tools: {supported}"),
+  );
+  supported
+}
+
+async fn ollama_model_supports_tools(
   model: &str,
-  llm_engine_type: &str,
   base_url: &str,
 ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-  let client = reqwest::Client::new();
-
-  match llm_engine_type {
-    "ollama" => {
-      // Use /api/show with POST
-      let endpoint = format!("{}/api/show", base_url);
-      let payload = serde_json::json!({ "name": model });
-
-      let resp = client.post(&endpoint).json(&payload).send().await?;
-
-      if !resp.status().is_success() {
-        return Ok(false);
-      }
-
-      let data: Value = resp.json().await?;
-      if let Some(capabilities) = data.get("capabilities").and_then(|v| v.as_array()) {
-        // Check if "tools" is in capabilities
-        return Ok(capabilities.iter().any(|c| c.as_str() == Some("tools")));
-      }
-
-      Ok(false)
-    }
-
-    "llama-server" => {
-      // Minimal test: send a prompt asking for JSON tool call
-      let payload = serde_json::json!({
-          "stream": false,
-          "messages": [
-            { "role": "system", "content": "You are a helpful assistant." },
-            { "role": "user", "content": "Calculate 1 + 1 using the available tools" }
-          ],
-          "max_tokens": 200,
-          "tools": [
-            {
-              "type": "function",
-              "function": {
-                "name": "calculator",
-                "description": "Perform a calculation",
-                "parameters": {
-                  "type": "object",
-                  "properties":{
-                    "operation": {
-                      "type": "string",
-                      "description": "The operation to be calculated"
-                    }
-                  },
-                  "required":["operation"]
-                }
-              }
-            }
-          ]
-      });
-
-      let endpoint = format!("{}/v1/chat/completions", base_url); // wrapper endpoint
-      let resp = client.post(&endpoint).json(&payload).send().await?;
-      let data: Value = resp.json().await?;
-
-      if let Some(choice) = data.get("choices").and_then(|c: &serde_json::Value| c.get(0)) {
-        if let Some(message) = choice.get("message") {
-          if message
-            .get("tool_calls")
-            .and_then(|arr: &serde_json::Value| arr.as_array())
-            .map_or(false, |a: &Vec<serde_json::Value>| !a.is_empty())
-          {
-            return Ok(true);
-          }
-        }
-      }
-
-      Ok(false)
-    }
-    _ => Ok(false),
+  let client = reqwest::Client::builder()
+    .timeout(Duration::from_secs(10))
+    .build()?;
+  let endpoint = format!("{}/api/show", base_url.trim_end_matches('/'));
+  let resp = client
+    .post(&endpoint)
+    .json(&json!({ "model": model }))
+    .send()
+    .await?;
+  if !resp.status().is_success() {
+    return Err(format!("{} returned {}", endpoint, resp.status()).into());
   }
+  let data: Value = resp.json().await?;
+  let supported = data
+    .get("capabilities")
+    .and_then(|v| v.as_array())
+    .map_or(false, |caps| caps.iter().any(|c| c.as_str() == Some("tools")));
+  Ok(supported)
 }

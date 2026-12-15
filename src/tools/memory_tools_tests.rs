@@ -1,0 +1,130 @@
+// ------------------------------------------------------------------
+//  Tests: store_memory / remember / forget_memory
+// ------------------------------------------------------------------
+//
+// The other tools are tested from `tests/tools/` by including their single
+// source file. These three reach into the crate (memory store, embedding
+// model, settings), so they are tested here, inside the crate, against a
+// temporary store (VTMATE_MEMORY_DIRECTORY) and a deterministic fake
+// embedder instead of the ONNX model. One test function: the store is a
+// process-wide singleton, so the scenario has to run in order.
+
+use super::Tool;
+use super::forget_memory::ForgetMemoryTool;
+use super::remember::RememberTool;
+use super::store_memory::StoreMemoryTool;
+use serde_json::json;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
+/// Bag of words, L2-normalised, e5 prefixes dropped: shared words give a
+/// small cosine distance, disjoint words a distance of 1. The words this test
+/// uses get their own dimension so no hash collision can blur the distances.
+fn fake_embed(text: &str) -> Vec<f32> {
+  const KNOWN: &[&str] = &["david", "lives", "in", "madrid", "spain", "likes", "coffee", "zebra", "quantum"];
+  let mut v = vec![0f32; 64];
+  for word in text
+    .to_lowercase()
+    .split(|c: char| !c.is_alphanumeric())
+    .filter(|w| !w.is_empty() && *w != "query" && *w != "passage")
+  {
+    let idx = match KNOWN.iter().position(|k| *k == word) {
+      Some(i) => i,
+      None => {
+        let mut h = DefaultHasher::new();
+        word.hash(&mut h);
+        KNOWN.len() + (h.finish() as usize % (64 - KNOWN.len()))
+      }
+    };
+    v[idx] += 1.0;
+  }
+  let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+  if norm > 0.0 {
+    for x in v.iter_mut() {
+      *x /= norm;
+    }
+  }
+  v
+}
+
+#[test]
+fn store_recall_and_forget_through_the_tools() {
+  let dir = std::env::temp_dir().join(format!("vtmate-memory-tools-{}", uuid::Uuid::new_v4()));
+  unsafe {
+    std::env::set_var("VTMATE_MEMORY_DIRECTORY", &dir);
+  }
+  crate::embedding::install_fake_embedder(fake_embed);
+
+  // The schema's predicate enum is the configured list.
+  let schema = StoreMemoryTool::new().json_schema().unwrap();
+  let allowed = schema["function"]["parameters"]["properties"]["predicate"]["enum"]
+    .as_array()
+    .unwrap()
+    .len();
+  assert_eq!(allowed, crate::memory::predicate_names().len());
+  assert_eq!(StoreMemoryTool::new().name(), "store_memory");
+  assert_eq!(ForgetMemoryTool::new().name(), "forget_memory");
+  assert_eq!(RememberTool::new().name(), "remember");
+
+  // Argument validation.
+  assert!(StoreMemoryTool::new().handle(&json!({ "subject": "David" })).is_err());
+  assert!(StoreMemoryTool::new().handle(&json!({ "subject": " ", "predicate": "likes", "object": "x" })).is_err());
+  let err = StoreMemoryTool::new()
+    .handle(&json!({ "subject": "David", "predicate": "teleported to", "object": "Madrid" }))
+    .unwrap_err()
+    .to_string();
+  assert!(err.contains("Unknown predicate 'teleported to'"), "{err}");
+  assert!(err.contains("lives in"), "lists the allowed predicates: {err}");
+  assert!(ForgetMemoryTool::new().handle(&json!({})).is_err());
+  assert!(RememberTool::new().handle(&json!({})).is_err());
+
+  // Nothing stored yet: remember says so without touching the model.
+  let none = RememberTool::new().handle(&json!({ "query": "David" })).unwrap();
+  assert!(none.starts_with("No stored memories"), "{none}");
+
+  // Store, then the same fact again (case differs, a location this time).
+  let stored = StoreMemoryTool::new()
+    .handle(&json!({ "subject": "David", "predicate": "Lives In", "object": "Madrid" }))
+    .unwrap();
+  assert_eq!(stored, "Stored memory: David lives in Madrid");
+  let again = StoreMemoryTool::new()
+    .handle(&json!({ "subject": "david", "predicate": "lives in", "object": "madrid", "location": "Spain" }))
+    .unwrap();
+  assert!(again.starts_with("Already known, refreshed"), "{again}");
+  StoreMemoryTool::new()
+    .handle(&json!({ "subject": "David", "predicate": "likes", "object": "coffee", "timestamp": 1_700_000_000 }))
+    .unwrap();
+  crate::memory::with_memory(|m| {
+    assert_eq!(m.len(), 2);
+    assert_eq!(m.get_by_location("spain").len(), 1, "refresh added the location");
+    assert_eq!(m.get_by_predicate("is home of").len(), 1, "inverse is indexed");
+    Ok(())
+  })
+  .unwrap();
+
+  // Recall: the matching fact comes back, the unrelated one stays out.
+  let out = RememberTool::new().handle(&json!({ "query": "David lives in Madrid" })).unwrap();
+  assert!(out.contains("David lives in Madrid (in Spain,"), "{out}");
+  assert!(!out.contains("coffee"), "{out}");
+  let none = RememberTool::new().handle(&json!({ "query": "zebra quantum" })).unwrap();
+  assert!(none.starts_with("No stored memories"), "{none}");
+
+  // Forget: narrowed, nothing, then everything about the subject.
+  let forgot = ForgetMemoryTool::new()
+    .handle(&json!({ "subject": "david", "predicate": "likes" }))
+    .unwrap();
+  assert!(forgot.starts_with("Forgot 1 memory:\nDavid likes coffee"), "{forgot}");
+  let nothing = ForgetMemoryTool::new()
+    .handle(&json!({ "subject": "nobody", "object": "x" }))
+    .unwrap();
+  assert!(nothing.starts_with("No stored memory matches subject 'nobody', object 'x'"), "{nothing}");
+  let rest = ForgetMemoryTool::new().handle(&json!({ "subject": "David" })).unwrap();
+  assert!(rest.starts_with("Forgot 1 memory:\nDavid lives in Madrid"), "{rest}");
+  crate::memory::with_memory(|m| {
+    assert!(m.is_empty());
+    Ok(())
+  })
+  .unwrap();
+
+  let _ = std::fs::remove_dir_all(&dir);
+}

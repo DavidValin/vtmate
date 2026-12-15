@@ -1,14 +1,17 @@
 // ------------------------------------------------------------------
 //  Tool: Store memory
 // ------------------------------------------------------------------
+//
+// Lets the LLM save one fact as a knowledge unit. The predicate must be one
+// of the configured ones ([predicates] in the settings file, or
+// `memory::DEFAULT_PREDICATES`): the tool schema's enum is generated from
+// them and the inverse is filled in from the same table.
 
 use super::Tool;
-use crate::memory::{KnowledgeUnit, Memory, Predicate};
-use crate::util;
+use crate::memory::KnowledgeUnit;
 use serde_json::Value;
 use serde_json::json;
-// use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 // API
 // ------------------------------------------------------------------
@@ -33,57 +36,62 @@ impl Tool for StoreMemoryTool {
     &self,
     tool_call_args: &Value,
   ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    // Extract required fields
     let subject = tool_call_args
       .get("subject")
       .and_then(|v| v.as_str())
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
       .ok_or("Missing or invalid 'subject'")?;
-    let predicate = tool_call_args
+    let predicate_name = tool_call_args
       .get("predicate")
       .and_then(|v| v.as_str())
       .ok_or("Missing or invalid 'predicate'")?;
     let object = tool_call_args
       .get("object")
       .and_then(|v| v.as_str())
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
       .ok_or("Missing or invalid 'object'")?;
 
+    let predicate = crate::memory::predicate(predicate_name).ok_or_else(|| {
+      format!(
+        "Unknown predicate '{}'. Allowed predicates: {}",
+        predicate_name,
+        crate::memory::predicate_names().join(", ")
+      )
+    })?;
+
     // Optional fields
-    let location = tool_call_args.get("location").and_then(|v| v.as_str());
+    let location = tool_call_args
+      .get("location")
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .map(str::to_string);
     let timestamp = match tool_call_args.get("timestamp") {
       Some(v) => {
         let secs = v.as_i64().ok_or("Invalid 'timestamp'")?;
-        Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs as u64))
+        SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs.max(0) as u64)
       }
-      None => None,
+      None => SystemTime::now(),
     };
 
-    let ts = timestamp.unwrap_or_else(|| SystemTime::now());
-
-    // Build knowledge unit
     let unit = KnowledgeUnit {
       subject: subject.to_string(),
-      predicate: Predicate {
-        name: predicate.to_string(),
-        inverse: "".to_string(),
-      },
+      predicate: predicate.clone(),
       object: object.to_string(),
-      location: location.map(|s| s.to_string()),
-      timestamp: ts,
+      location,
+      timestamp,
     };
 
-    // Load or create memory
-    let memory_path = crate::memory::ensure_memory_path();
-    let path = memory_path.as_str();
-    let mut memory = crate::memory::ensure_memory_file(path)?;
-
-    // Store unit and persist
-    memory.store(unit);
-    memory.save_to_file(path)?;
-
-    Ok(format!(
-      "Stored memory: {} {} {}",
-      subject, predicate, object
-    ))
+    // Embed and persist through the process-wide store
+    let fact = format!("{} {} {}", subject, predicate.name, object);
+    Ok(match crate::memory::remember_unit(unit)? {
+      crate::memory::Stored::New(_) => format!("Stored memory: {fact}"),
+      crate::memory::Stored::Refreshed(_) => {
+        format!("Already known, refreshed instead of duplicating: {fact}")
+      }
+    })
   }
 
   fn json_schema(&self) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
@@ -97,64 +105,16 @@ impl Tool for StoreMemoryTool {
           "properties": {
             "subject": {
               "type": "string",
-              "description": "the person or thing performing the action."
+              "description": "the person or thing performing the action, or that the fact is about."
             },
             "predicate": {
               "type": "string",
-              "description": "the verb",
-              "enum": [
-                "believed",
-                "assumed",
-                "made",
-                "saw",
-                "said",
-                "said to",
-                "failed at",
-                "wanted",
-                "thought",
-                "asked about",
-                "planned",
-                "requested",
-                "ordered",
-                "complained about",
-                "ocurred at",
-                "created",
-                "met with",
-                "destroyed",
-                "modified",
-                "examined",
-                "inspected",
-                "evaluated",
-                "tested",
-                "analyzed",
-                "calculated",
-                "estimated",
-                "predicted",
-                "performed",
-                "executed",
-                "completed",
-                "succeeded",
-                "confirmed",
-                "approved",
-                "denied",
-                "received",
-                "sent",
-                "delivered",
-                "communicated",
-                "informed",
-                "informed about",
-                "questioned",
-                "inquired",
-                "participated in",
-                "attended",
-                "presented",
-                "displayed",
-                "demonstrated"
-              ]
+              "description": "the verb or relation",
+              "enum": crate::memory::predicate_names()
             },
             "object": {
               "type": "string",
-              "description": "the person or thing that receives the action of the verb"
+              "description": "the person or thing that receives the action of the verb, or the value of the fact"
             },
             "location": {
               "type": "string",
@@ -162,7 +122,7 @@ impl Tool for StoreMemoryTool {
             },
             "timestamp": {
               "type": "integer",
-              "description": "optional timestamp if its specified or inferred from the message"
+              "description": "optional unix timestamp (seconds) if its specified or inferred from the message"
             }
           },
           "required": [

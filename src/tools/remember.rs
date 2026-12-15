@@ -4,10 +4,8 @@
 
 use super::Tool;
 use crate::memory::Memory;
-use crate::util;
 use serde_json::Value;
 use serde_json::json;
-// use std::path::Path;
 
 // API
 // ------------------------------------------------------------------
@@ -39,20 +37,13 @@ impl Tool for RememberTool {
       .and_then(|v| v.as_str())
       .ok_or("Missing or invalid 'query'")?;
 
-    // Load or create memory
-    let memory_path = crate::memory::ensure_memory_path();
-    let path = memory_path.as_str();
-    let memory = crate::memory::ensure_memory_file(path)?;
-
-    // Perform query
-    let top_k = 5;
-    let ef_search = 50;
-    let retrieved_units = memory.query(query, top_k, ef_search);
-
-    // Build context string
-    let context_text = Memory::build_context_from_units(&retrieved_units);
-
-    Ok(context_text)
+    // Same relevance-filtered recall the system prompt uses, a little wider.
+    let recalled = crate::memory::recall_text(query, 5)?;
+    if recalled.is_empty() {
+      return Ok("No stored memories are relevant to this query.".to_string());
+    }
+    let units: Vec<_> = recalled.into_iter().map(|r| r.unit).collect();
+    Ok(Memory::build_context_from_units(&units))
   }
 
   fn json_schema(&self) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {

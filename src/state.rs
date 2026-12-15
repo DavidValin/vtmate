@@ -83,6 +83,8 @@ pub struct AppState {
   pub baseurl: Arc<Mutex<String>>,
   pub model: Arc<Mutex<String>>,
   pub api_key: Arc<Mutex<String>>,
+  /// The live agent's `tools` list, so `live_agent_settings` keeps it.
+  pub tools: Arc<Mutex<Vec<String>>>,
   pub system_prompt: Arc<Mutex<String>>,
   pub playback: PlaybackState,
   pub status_line: Arc<Mutex<String>>,
@@ -194,6 +196,7 @@ impl AppState {
       baseurl: Arc::new(Mutex::new(String::new())),
       model: Arc::new(Mutex::new(String::new())),
       api_key: Arc::new(Mutex::new(String::new())),
+      tools: Arc::new(Mutex::new(Vec::new())),
       system_prompt: Arc::new(Mutex::new(String::new())),
       ui: UiState {
         thinking: Arc::new(AtomicBool::new(false)),
@@ -288,6 +291,7 @@ impl AppState {
     *self.baseurl.lock().unwrap() = agent.baseurl.clone();
     *self.model.lock().unwrap() = agent.model.clone();
     *self.api_key.lock().unwrap() = agent.api_key.clone();
+    *self.tools.lock().unwrap() = agent.tools.clone();
     *self.system_prompt.lock().unwrap() = agent.system_prompt.clone();
     self.ptt.store(agent.ptt, Ordering::Relaxed);
     self.sound_threshold_peak.store(
@@ -324,9 +328,7 @@ impl AppState {
       end_silence_ms: self.end_silence_ms.load(Ordering::Relaxed),
       voice_speed: self.speed.load(Ordering::Relaxed) as f32 / 10.0,
       system_prompt_name: None,
-      // TODO: AppState doesn't track the live agent's tool list yet, so a
-      // Ctrl+S save currently drops it. Needs a `tools` field on AppState.
-      tools: Vec::new(),
+      tools: self.tools.lock().unwrap().clone(),
     }
   }
 
@@ -440,7 +442,7 @@ mod tests {
       end_silence_ms: 900,
       voice_speed: 1.5,
       system_prompt_name: None,
-      tools: Vec::new(),
+      tools: vec!["remember".to_string(), "web_fetch".to_string()],
     }
   }
 

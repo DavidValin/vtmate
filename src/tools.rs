@@ -8,6 +8,7 @@ use glob::GlobTool;
 use grep::GrepTool;
 use http_request::HttpRequestTool;
 use read_file::ReadFileTool;
+use forget_memory::ForgetMemoryTool;
 use remember::RememberTool;
 use search::SearchTool;
 use serde_json::{Value, json};
@@ -25,6 +26,7 @@ pub mod glob;
 pub mod grep;
 pub mod http_request;
 pub mod read_file;
+pub mod forget_memory;
 pub mod remember;
 pub mod search;
 pub mod store_memory;
@@ -75,6 +77,7 @@ pub fn tools_schemas(
       "glob" => schemas.push(GlobTool::new().json_schema()?),
       "grep" => schemas.push(GrepTool::new().json_schema()?),
       "store_memory" => schemas.push(StoreMemoryTool::new().json_schema()?),
+      "forget_memory" => schemas.push(ForgetMemoryTool::new().json_schema()?),
       "remember" => schemas.push(RememberTool::new().json_schema()?),
       _ => {
         if let Some(tool) = http_tool_map.get(name.as_str()) {
@@ -187,6 +190,7 @@ fn try_handle_tool_call(
     "glob" => GlobTool::new().json_schema()?,
     "grep" => GrepTool::new().json_schema()?,
     "store_memory" => StoreMemoryTool::new().json_schema()?,
+    "forget_memory" => ForgetMemoryTool::new().json_schema()?,
     "remember" => RememberTool::new().json_schema()?,
     _ => {
       let http_tools = load_http_tools();
@@ -210,6 +214,7 @@ fn try_handle_tool_call(
     "glob" => GlobTool::new().handle(args),
     "grep" => GrepTool::new().handle(args),
     "store_memory" => StoreMemoryTool::new().handle(args),
+    "forget_memory" => ForgetMemoryTool::new().handle(args),
     "remember" => RememberTool::new().handle(args),
     _ => {
       let http_tools = load_http_tools();
@@ -221,3 +226,6 @@ fn try_handle_tool_call(
     }
   }
 }
+
+#[cfg(test)]
+mod memory_tools_tests;

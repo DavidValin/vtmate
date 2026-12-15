@@ -177,7 +177,114 @@ pub async fn stream_cli_response_into(
 
   let (system, transcript) = flatten_prompt(messages);
   let args = chat_args(&provider, target.model.trim(), system.as_deref(), &transcript);
+  run_cli_turn(
+    &spec,
+    &provider,
+    target,
+    args,
+    interrupt_counter,
+    expected_interrupt,
+    on_piece,
+  )
+  .await
+}
 
+/// `stream_cli_response_into` with vtmate's tools: a cli has no function
+/// calling API, so the tools are described in the system prompt and the model
+/// is asked to write a call as a `<tool_call>{"name": .., "arguments": {..}}
+/// </tool_call>` block. Those blocks are filtered out of the spoken text and
+/// handed to `on_tool_call` in the OpenAI shape the rest of the app expects;
+/// earlier tool calls and results in `messages` are rendered back into the
+/// transcript the same way, so the next turn sees the exchange.
+pub async fn stream_cli_response_with_tools(
+  messages: &[crate::conversation::ChatMessage],
+  target: &crate::llm::LlmTarget,
+  interrupt_counter: Arc<AtomicU64>,
+  expected_interrupt: u64,
+  on_piece: &mut dyn FnMut(&str),
+  tools: &[String],
+  mut on_tool_call: Option<&mut dyn FnMut(&Value)>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+  if tools.is_empty() {
+    return stream_cli_response_into(
+      messages,
+      target,
+      interrupt_counter,
+      expected_interrupt,
+      on_piece,
+    )
+    .await;
+  }
+  let provider = target.provider.trim().to_lowercase();
+  let Some(spec) = spec(&provider) else {
+    return Err(format!("Unsupported cli provider '{}'", target.provider).into());
+  };
+  if which_missing(spec.binary) {
+    return Err(format!("'{}' is not installed or not on PATH", spec.binary).into());
+  }
+
+  let schemas = crate::tools::tools_schemas(tools)?;
+  let (system, transcript) = flatten_prompt_with_tools(messages, &schemas);
+  let args = chat_args(&provider, target.model.trim(), Some(&system), &transcript);
+
+  let mut filter = ToolCallTextFilter::default();
+  let result = {
+    let mut sink = |piece: &str| {
+      for event in filter.push(piece) {
+        dispatch_tool_event(event, on_piece, &mut on_tool_call);
+      }
+    };
+    run_cli_turn(
+      &spec,
+      &provider,
+      target,
+      args,
+      interrupt_counter,
+      expected_interrupt,
+      &mut sink,
+    )
+    .await
+  };
+  for event in filter.finish() {
+    dispatch_tool_event(event, on_piece, &mut on_tool_call);
+  }
+  result
+}
+
+fn dispatch_tool_event(
+  event: ToolCallEvent,
+  on_piece: &mut dyn FnMut(&str),
+  on_tool_call: &mut Option<&mut dyn FnMut(&Value)>,
+) {
+  match event {
+    ToolCallEvent::Text(text) => on_piece(&text),
+    ToolCallEvent::Call(call) => {
+      let name = call
+        .pointer("/function/name")
+        .and_then(|n| n.as_str())
+        .unwrap_or("");
+      let args = call
+        .pointer("/function/arguments")
+        .and_then(|a| a.as_str())
+        .unwrap_or("");
+      crate::log::send_line(&format!("\n\x1b[32m {} called with {}", name, args));
+      if let Some(cb) = on_tool_call.as_mut() {
+        cb(&call);
+      }
+    }
+  }
+}
+
+/// Run one cli turn with `args` and stream its answer text into `on_piece`.
+async fn run_cli_turn(
+  spec: &Spec,
+  provider: &str,
+  target: &crate::llm::LlmTarget,
+  args: Vec<String>,
+  interrupt_counter: Arc<AtomicU64>,
+  expected_interrupt: u64,
+  on_piece: &mut dyn FnMut(&str),
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
   let mut cmd = tokio::process::Command::new(spec.binary);
   cmd
     .args(&args)
@@ -726,6 +833,225 @@ fn flatten_prompt(messages: &[crate::conversation::ChatMessage]) -> (Option<Stri
   (system, transcript.trim_end().to_string())
 }
 
+// Tool calling over a text-only cli
+// ------------------------------------------------------------------
+
+const TOOL_CALL_OPEN: &str = "<tool_call>";
+const TOOL_CALL_CLOSE: &str = "</tool_call>";
+
+/// The system-prompt section that teaches a cli model the text protocol.
+fn tool_protocol_text(schemas: &[Value]) -> String {
+  let mut out = String::from(
+    "You can call tools. Each available tool, as a JSON schema (name, description, parameters):\n",
+  );
+  for schema in schemas {
+    let function = schema.get("function").unwrap_or(schema);
+    out.push_str(&serde_json::to_string(function).unwrap_or_default());
+    out.push('\n');
+  }
+  out.push_str(&format!(
+    "\nTo call a tool, write exactly this on its own line and then stop:\n\
+     {open}{{\"name\": \"<tool name>\", \"arguments\": {{<arguments object>}}}}{close}\n\
+     The tool's result comes back to you as a \"Tool result\" entry; then answer the user, \
+     or call another tool. Never describe, narrate or pretend a tool call: either write the \
+     block exactly as shown, or answer in prose without it.",
+    open = TOOL_CALL_OPEN,
+    close = TOOL_CALL_CLOSE
+  ));
+  out
+}
+
+/// `flatten_prompt` for a tool-enabled turn: the protocol is appended to the
+/// system prompt, earlier tool calls are rendered as the blocks the model
+/// wrote, and tool results as "Tool result" entries.
+fn flatten_prompt_with_tools(
+  messages: &[crate::conversation::ChatMessage],
+  schemas: &[Value],
+) -> (String, String) {
+  let mut system_parts: Vec<String> = Vec::new();
+  let mut transcript = String::new();
+  for m in messages {
+    let content = m.content.trim();
+    match m.role.as_str() {
+      "system" => {
+        if !content.is_empty() {
+          system_parts.push(content.to_string());
+        }
+      }
+      "assistant" => {
+        let mut rendered = content.to_string();
+        if let Some(calls) = &m.tool_calls {
+          for tc in calls {
+            let name = tc
+              .pointer("/function/name")
+              .and_then(|n| n.as_str())
+              .unwrap_or("");
+            let args = tc
+              .pointer("/function/arguments")
+              .cloned()
+              .unwrap_or_else(|| serde_json::json!({}));
+            let args = match args {
+              Value::String(s) => serde_json::from_str(&s).unwrap_or_else(|_| serde_json::json!({})),
+              other => other,
+            };
+            if !rendered.is_empty() {
+              rendered.push('\n');
+            }
+            rendered.push_str(TOOL_CALL_OPEN);
+            rendered.push_str(&serde_json::json!({ "name": name, "arguments": args }).to_string());
+            rendered.push_str(TOOL_CALL_CLOSE);
+          }
+        }
+        if rendered.trim().is_empty() {
+          continue;
+        }
+        transcript.push_str("Assistant: ");
+        transcript.push_str(&rendered);
+        transcript.push_str("\n\n");
+      }
+      "tool" => {
+        transcript.push_str(&format!(
+          "Tool result ({}): {}\n\n",
+          m.tool_name.as_deref().unwrap_or("tool"),
+          content
+        ));
+      }
+      _ => {
+        if content.is_empty() {
+          continue;
+        }
+        transcript.push_str("User: ");
+        transcript.push_str(content);
+        transcript.push_str("\n\n");
+      }
+    }
+  }
+  system_parts.push(tool_protocol_text(schemas));
+  (system_parts.join("\n\n"), transcript.trim_end().to_string())
+}
+
+enum ToolCallEvent {
+  Text(String),
+  Call(Value),
+}
+
+/// Splits a cli's streamed answer into spoken text and `<tool_call>` blocks.
+/// Text is released as it arrives, except a trailing fragment that could be
+/// the start of an opening tag, which waits for the next piece.
+#[derive(Default)]
+struct ToolCallTextFilter {
+  buf: String,
+  in_call: bool,
+  calls_seen: usize,
+}
+
+impl ToolCallTextFilter {
+  fn push(&mut self, piece: &str) -> Vec<ToolCallEvent> {
+    self.buf.push_str(piece);
+    let mut out = Vec::new();
+    loop {
+      if self.in_call {
+        let Some(end) = self.buf.find(TOOL_CALL_CLOSE) else {
+          break; // the block is still being written
+        };
+        let body = self.buf[..end].to_string();
+        self.buf.drain(..end + TOOL_CALL_CLOSE.len());
+        self.in_call = false;
+        if let Some(call) = self.parse_call(&body) {
+          out.push(ToolCallEvent::Call(call));
+        }
+        continue;
+      }
+      if let Some(start) = self.buf.find(TOOL_CALL_OPEN) {
+        let text = self.buf[..start].to_string();
+        self.buf.drain(..start + TOOL_CALL_OPEN.len());
+        self.in_call = true;
+        if !text.is_empty() {
+          out.push(ToolCallEvent::Text(text));
+        }
+        continue;
+      }
+      let keep = partial_suffix_len(&self.buf, TOOL_CALL_OPEN);
+      let release = self.buf.len() - keep;
+      if release > 0 {
+        let text: String = self.buf.drain(..release).collect();
+        out.push(ToolCallEvent::Text(text));
+      }
+      break;
+    }
+    out
+  }
+
+  /// End of the answer: a block the model never closed is still parsed; any
+  /// held-back text is released.
+  fn finish(&mut self) -> Vec<ToolCallEvent> {
+    let rest = std::mem::take(&mut self.buf);
+    let mut out = Vec::new();
+    if self.in_call {
+      self.in_call = false;
+      if let Some(call) = self.parse_call(&rest) {
+        out.push(ToolCallEvent::Call(call));
+      }
+    } else if !rest.is_empty() {
+      out.push(ToolCallEvent::Text(rest));
+    }
+    out
+  }
+
+  /// `{"name": .., "arguments": ..}` (a ```json fence around it is tolerated)
+  /// as an OpenAI-shaped tool call with a synthetic id.
+  fn parse_call(&mut self, body: &str) -> Option<Value> {
+    let body = body
+      .trim()
+      .trim_start_matches("```json")
+      .trim_start_matches("```")
+      .trim_end_matches("```")
+      .trim();
+    let parsed: Value = match serde_json::from_str(body) {
+      Ok(v) => v,
+      Err(e) => {
+        crate::log::log(
+          "warning",
+          &format!("cli tool call block is not valid JSON, ignored: {e}: {body}"),
+        );
+        return None;
+      }
+    };
+    let name = parsed.get("name").and_then(|n| n.as_str())?.trim().to_string();
+    if name.is_empty() {
+      return None;
+    }
+    let args = parsed
+      .get("arguments")
+      .or_else(|| parsed.get("parameters"))
+      .cloned()
+      .unwrap_or_else(|| serde_json::json!({}));
+    let args = match args {
+      Value::Object(o) => Value::Object(o),
+      Value::String(s) => serde_json::from_str(&s)
+        .ok()
+        .filter(Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({})),
+      _ => serde_json::json!({}),
+    };
+    self.calls_seen += 1;
+    Some(serde_json::json!({
+      "id": format!("call_cli_{}", self.calls_seen),
+      "type": "function",
+      "function": { "name": name, "arguments": args.to_string() }
+    }))
+  }
+}
+
+/// Length of the longest proper prefix of `tag` that `buf` ends with.
+fn partial_suffix_len(buf: &str, tag: &str) -> usize {
+  let max = tag.len().min(buf.len());
+  (1..max)
+    .rev()
+    .find(|&n| buf.is_char_boundary(buf.len() - n) && buf.ends_with(&tag[..n]))
+    .unwrap_or(0)
+}
+
 fn which_missing(binary: &str) -> bool {
   let finder = if cfg!(windows) { "where" } else { "which" };
   std::process::Command::new(finder)
@@ -778,5 +1104,145 @@ fn friendly_cli_error(provider: &str, primary: &str, stderr_text: &str) -> Strin
   match extra_context {
     Some(extra) => format!("{}: {} ({})", provider, primary, extra),
     None => format!("{}: {}", provider, primary),
+  }
+}
+
+#[cfg(test)]
+mod tool_protocol_tests {
+  use super::*;
+
+  fn collect(filter: &mut ToolCallTextFilter, pieces: &[&str]) -> (String, Vec<Value>) {
+    let mut text = String::new();
+    let mut calls = Vec::new();
+    let mut take = |events: Vec<ToolCallEvent>| {
+      for e in events {
+        match e {
+          ToolCallEvent::Text(t) => text.push_str(&t),
+          ToolCallEvent::Call(c) => calls.push(c),
+        }
+      }
+    };
+    for p in pieces {
+      take(filter.push(p));
+    }
+    take(filter.finish());
+    (text, calls)
+  }
+
+  #[test]
+  fn text_without_tags_passes_through() {
+    let mut f = ToolCallTextFilter::default();
+    let (text, calls) = collect(&mut f, &["Hello ", "there, <b>bold</b> ", "and done."]);
+    assert_eq!(text, "Hello there, <b>bold</b> and done.");
+    assert!(calls.is_empty());
+  }
+
+  #[test]
+  fn call_split_across_pieces_is_assembled_and_stripped() {
+    let mut f = ToolCallTextFilter::default();
+    let (text, calls) = collect(
+      &mut f,
+      &[
+        "Let me check. <tool_",
+        "call>{\"name\": \"web_fetch\", \"argu",
+        "ments\": {\"url\": \"https://x.y\"}}</tool_call> Done.",
+      ],
+    );
+    assert_eq!(text, "Let me check.  Done.");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["id"], "call_cli_1");
+    assert_eq!(calls[0]["function"]["name"], "web_fetch");
+    let args: Value = serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(args["url"], "https://x.y");
+  }
+
+  #[test]
+  fn partial_tag_is_held_back_then_released_when_it_was_text() {
+    let mut f = ToolCallTextFilter::default();
+    let first = f.push("a < b and <tool");
+    let released: String = first
+      .into_iter()
+      .map(|e| match e {
+        ToolCallEvent::Text(t) => t,
+        _ => String::new(),
+      })
+      .collect();
+    assert_eq!(released, "a < b and ", "a possible tag start waits");
+    let (text, calls) = collect(&mut f, &["box is a word"]);
+    assert_eq!(text, "<toolbox is a word");
+    assert!(calls.is_empty());
+  }
+
+  #[test]
+  fn unclosed_block_is_parsed_at_finish_and_fences_are_tolerated() {
+    let mut f = ToolCallTextFilter::default();
+    let (text, calls) = collect(
+      &mut f,
+      &["<tool_call>```json\n{\"name\": \"store_memory\", \"arguments\": \"{\\\"subject\\\": \\\"David\\\"}\"}\n```"],
+    );
+    assert_eq!(text, "");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["function"]["name"], "store_memory");
+    assert!(calls[0]["function"]["arguments"].as_str().unwrap().contains("David"));
+  }
+
+  #[test]
+  fn two_calls_and_garbage_block() {
+    let mut f = ToolCallTextFilter::default();
+    let (text, calls) = collect(
+      &mut f,
+      &["<tool_call>{\"name\":\"a\",\"arguments\":{}}</tool_call><tool_call>not json</tool_call><tool_call>{\"name\":\"b\"}</tool_call>tail"],
+    );
+    assert_eq!(text, "tail");
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1]["id"], "call_cli_2");
+    assert_eq!(calls[1]["function"]["arguments"], "{}");
+  }
+
+  #[test]
+  fn transcript_renders_tool_exchange_and_protocol() {
+    use crate::conversation::ChatMessage;
+    let messages = vec![
+      ChatMessage { role: "system".into(), content: "Be brief.".into(), ..Default::default() },
+      ChatMessage { role: "user".into(), content: "Weather in Madrid?".into(), ..Default::default() },
+      ChatMessage {
+        role: "assistant".into(),
+        content: "".into(),
+        tool_calls: Some(vec![serde_json::json!({
+          "id": "call_1", "type": "function",
+          "function": { "name": "get_weather", "arguments": "{\"city\":\"Madrid\"}" }
+        })]),
+        ..Default::default()
+      },
+      ChatMessage {
+        role: "tool".into(),
+        content: "{\"temp\": 21}".into(),
+        tool_call_id: Some("call_1".into()),
+        tool_name: Some("get_weather".into()),
+        ..Default::default()
+      },
+    ];
+    let schema = serde_json::json!({ "type": "function", "function": { "name": "get_weather", "parameters": {} } });
+    let (system, transcript) = flatten_prompt_with_tools(&messages, &[schema]);
+    assert!(system.starts_with("Be brief."));
+    assert!(system.contains("\"name\":\"get_weather\""));
+    assert!(system.contains(TOOL_CALL_OPEN) && system.contains(TOOL_CALL_CLOSE));
+    // JSON key order depends on serde_json features: compare the parsed block.
+    let (head, rest) = transcript.split_once(TOOL_CALL_OPEN).unwrap();
+    let (block, tail) = rest.split_once(TOOL_CALL_CLOSE).unwrap();
+    assert_eq!(head, "User: Weather in Madrid?\n\nAssistant: ");
+    assert_eq!(
+      serde_json::from_str::<Value>(block).unwrap(),
+      serde_json::json!({ "name": "get_weather", "arguments": { "city": "Madrid" } })
+    );
+    assert_eq!(tail, "\n\nTool result (get_weather): {\"temp\": 21}");
+  }
+
+  #[test]
+  fn partial_suffix() {
+    assert_eq!(partial_suffix_len("abc<tool_", "<tool_call>"), 6);
+    assert_eq!(partial_suffix_len("abc<", "<tool_call>"), 1);
+    assert_eq!(partial_suffix_len("abc", "<tool_call>"), 0);
+    assert_eq!(partial_suffix_len("é<to", "<tool_call>"), 3);
   }
 }

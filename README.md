@@ -66,6 +66,8 @@ https://github.com/user-attachments/assets/e295a496-d7cf-486e-a561-eea42277d8de
   - [Separate agents](#separate-agents)
   - [Custom voices](#custom-voices)
   - [Voice cloning](#voice-cloning)
+  - [Tools](#tools)
+  - [Memory](#memory)
   - [Model files](#model-files)
 - [Language support](#language-support)
 - [Acceleration support](#acceleration-support)
@@ -515,6 +517,10 @@ Available tools:
 * `bash_command`: Executes a bash command on the host system
 * `search`: Searches the web for a term (q) and return a list of results (title+url)
 * `web_fetch`: Fetches a single web page using a url and returns a JSON containing its content and links
+* `remember`: Retrieves memories relevant to a query (see [Memory](#memory))
+* `store_memory` / `forget_memory`: Store or delete a memory on demand; both are also used automatically after each turn (see [Memory](#memory))
+
+Tool calling works with the local servers (`ollama`, `llama-server`, `openai-compatible-api`), with the hosted providers that speak the OpenAI protocol (`openai-api`, `groq-api`, `mistral-api`, `deepseek-api`, `openrouter-api`, `xai-api`) and with every `*-cli` provider. A cli has no function-calling API, so vtmate describes the tools in the system prompt and the model writes a call as a `<tool_call>{"name": ..., "arguments": {...}}</tool_call>` block, which vtmate executes and feeds back; the block is never spoken. `anthropic-api` and `google-api` answer without tools for now (a warning is logged once per agent).
 
 vtmate supports **dynamic HTTP request tools** — custom API call definitions loaded from JSON files. Each definition registers a new tool that the LLM can call.
 
@@ -550,11 +556,48 @@ Create a JSON file in `~/.vtmate/tools/http_requests/` with this structure:
 
 The `tool_definition` provides the JSON schema for the LLM tool call. The `tool_http_handler` translates the LLM's call into an actual HTTP request — values can reference call arguments with `PICK_FROM['key']` template syntax. Parameters with a `default` are optional; all others are required.
 
-To enable a tool for an agent, add its name to the `tools` setting in `~/.vtmate/settings`:
+To enable a tool for an agent, add its name to the `tools` setting of that `[agent]` in `~/.vtmate/agents`:
 
 ```ini
 tools = web_fetch, bash_command, search, get_weather
 ```
+
+###  Memory
+
+vtmate keeps a long-term memory across conversations. After each reply (conversation and debate turns), a silent background call asks the model to extract the facts worth keeping from what you just said, as `subject / predicate / object` units with an optional location and time, for example `David / lives in / Madrid`. Before each reply in conversation mode, the memories relevant to what you said are added to the system prompt, so the assistant can use them. Memory extraction needs a provider that can carry tool calls (see [Tools](#tools)).
+
+Memories are stored under `~/.vtmate/memory/` as binary data (a sled database with exact indexes on subject, predicate, object and location) plus a vector index for recall by meaning. Recall uses the multilingual `intfloat/multilingual-e5-small` sentence-embedding model (bundled with vtmate, ~100 languages), so a fact stored in one wording is found from another. The same fact is never stored twice: a repeat refreshes its timestamp instead. The model can also delete memories you say are wrong or outdated (`forget_memory`).
+
+Settings, in `~/.vtmate/settings`:
+
+```ini
+[memory]
+enabled = true        # store after each reply, recall before the next one
+recall_max = 3        # memories injected into the system prompt per turn
+
+[predicates]
+# predicate = inverse. The model may only use these predicates when it stores
+# a memory; the inverse phrases the same fact from the object's side.
+said = was said by
+lives in = is home of
+likes = is liked by
+...
+```
+
+A fresh settings file comes with the full default list (events such as `said`, `wanted`, `planned`, and states such as `is`, `has`, `likes`, `lives in`, `works at`). Edit, add or remove lines freely; without the section the defaults apply.
+
+Inspect the memory from the command line:
+
+```
+vtmate --get-memories                          # every memory, oldest first
+vtmate --get-memories-by-subject "David"       # exact lookups, case-insensitive
+vtmate --get-memories-by-predicate "lives in"  # also by inverse: "is home of"
+vtmate --get-memories-by-object "Madrid"
+vtmate --get-memories-by-location "Spain"
+vtmate --query-memory "where does David live"  # nearest memories, with their distance
+```
+
+Environment overrides: `VTMATE_MEMORY_DIRECTORY` (the store) and `VTMATE_MEMORY_EMBEDDING_DIRECTORY` (the embedding model files).
 
 ###  Model files
 

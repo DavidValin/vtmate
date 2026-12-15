@@ -7,6 +7,86 @@ tts_background_combo = ctrl+alt+r
 stt_and_paste_background_ptt_combo = ctrl+alt+s
 llm_background_reset = ctrl+q
 
+[memory]
+# Long-term memory: facts extracted from each conversation turn, recalled
+# by meaning before the next reply.
+enabled = true
+# Memories injected into the system prompt per turn.
+recall_max = 3
+
+[predicates]
+# predicate = inverse. The LLM may only use these predicates when it stores
+# a memory (subject, predicate, object); the inverse phrases the same fact
+# from the object's side, and both are searchable with
+# --get-memories-by-predicate. Edit, add or remove lines freely.
+believed = was believed by
+assumed = was assumed by
+made = was made by
+saw = was seen by
+said = was said by
+said to = was told by
+failed at = was a failure of
+wanted = was wanted by
+thought = was thought by
+asked about = was asked about by
+planned = was planned by
+requested = was requested by
+ordered = was ordered by
+complained about = was complained about by
+occurred at = was the scene of
+created = was created by
+met with = met with
+destroyed = was destroyed by
+modified = was modified by
+examined = was examined by
+inspected = was inspected by
+evaluated = was evaluated by
+tested = was tested by
+analyzed = was analyzed by
+calculated = was calculated by
+estimated = was estimated by
+predicted = was predicted by
+performed = was performed by
+executed = was executed by
+completed = was completed by
+succeeded at = was a success of
+confirmed = was confirmed by
+approved = was approved by
+denied = was denied by
+received = was received by
+sent = was sent by
+delivered = was delivered by
+communicated = was communicated by
+informed = was informed by
+informed about = was informed about by
+questioned = was questioned by
+inquired about = was inquired about by
+participated in = had as participant
+attended = was attended by
+presented = was presented by
+displayed = was displayed by
+demonstrated = was demonstrated by
+is = describes
+is called = is the name of
+has = belongs to
+owns = is owned by
+likes = is liked by
+dislikes = is disliked by
+prefers = is preferred by
+is interested in = interests
+knows = is known by
+needs = is needed by
+uses = is used by
+lives in = is home of
+was born in = is the birthplace of
+works at = employs
+works as = is the occupation of
+studies = is studied by
+speaks = is spoken by
+is married to = is married to
+is friends with = is friends with
+is related to = is related to
+
 [system_prompt]
 name = concise_assistant
 ---

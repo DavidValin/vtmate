@@ -323,6 +323,10 @@ impl DaemonSettings {
 pub struct LeadingSections {
   pub general: Option<String>,
   pub daemon: Option<String>,
+  /// `[memory]`: long-term memory switches (see `MemorySettings`).
+  pub memory: Option<String>,
+  /// `[predicates]`: `predicate = inverse` lines the LLM may store memories with.
+  pub predicates: Option<String>,
   pub rest: String,
   /// Bodies of the `[system_prompt]` blocks, keyed by their `name`. Agents
   /// pull them in with `system_prompt = @<name>`.
@@ -351,6 +355,8 @@ pub fn split_leading_sections(text: &str) -> LeadingSections {
     Rest,
     General,
     Daemon,
+    Memory,
+    Predicates,
     /// Inside a [system_prompt], before its opening fence.
     PromptKeys,
     /// Inside the fenced body of a [system_prompt].
@@ -406,6 +412,14 @@ pub fn split_leading_sections(text: &str) -> LeadingSections {
           out.daemon.get_or_insert_with(String::new);
           Cur::Daemon
         }
+        "[memory]" => {
+          out.memory.get_or_insert_with(String::new);
+          Cur::Memory
+        }
+        "[predicates]" => {
+          out.predicates.get_or_insert_with(String::new);
+          Cur::Predicates
+        }
         "[system_prompt]" => {
           prompt_name = None;
           prompt_body.clear();
@@ -429,6 +443,8 @@ pub fn split_leading_sections(text: &str) -> LeadingSections {
       Cur::Rest => out.rest.push_str(line),
       Cur::General => out.general.as_mut().unwrap().push_str(line),
       Cur::Daemon => out.daemon.as_mut().unwrap().push_str(line),
+      Cur::Memory => out.memory.as_mut().unwrap().push_str(line),
+      Cur::Predicates => out.predicates.as_mut().unwrap().push_str(line),
       Cur::PromptKeys => {
         if let Some(v) = prompt_key_value(line, "name") {
           prompt_name = Some(v);
@@ -576,6 +592,137 @@ fn clean_ini_block(block: &str) -> String {
     }
   }
   clean_section
+}
+
+/// `[memory]` and `[predicates]` sections of the settings file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemorySettings {
+  /// Store facts after each reply and recall them before the next one.
+  pub enabled: bool,
+  /// Memories injected into the system prompt per turn.
+  pub recall_max: usize,
+  /// `(predicate, inverse)` pairs the LLM may store memories with, in file
+  /// order. The inverse phrases the same fact from the object's side.
+  pub predicates: Vec<(String, String)>,
+}
+
+impl Default for MemorySettings {
+  fn default() -> Self {
+    Self {
+      enabled: true,
+      recall_max: 3,
+      predicates: crate::memory::DEFAULT_PREDICATES
+        .iter()
+        .map(|(p, i)| (p.to_string(), i.to_string()))
+        .collect(),
+    }
+  }
+}
+
+/// Parse the `[memory]` and `[predicates]` sections (defaults when absent).
+pub fn load_memory_settings(settings_path: &std::path::Path) -> Result<MemorySettings, Error> {
+  let text = read_to_string(settings_path)?;
+  parse_memory_settings(&text)
+}
+
+pub fn parse_memory_settings(text: &str) -> Result<MemorySettings, Error> {
+  let sections = split_leading_sections(text);
+  let mut m = MemorySettings::default();
+  if let Some(block) = sections.memory {
+    for line in clean_ini_block(&block).lines() {
+      let Some((key, value)) = line.split_once('=') else {
+        continue;
+      };
+      match key.trim() {
+        "enabled" => {
+          m.enabled = parse_bool(value).ok_or_else(|| {
+            Error::msg(format!(
+              "[memory] enabled must be true or false, got '{}'",
+              value.trim()
+            ))
+          })?
+        }
+        "recall_max" => {
+          m.recall_max = value.trim().parse().map_err(|_| {
+            Error::msg(format!(
+              "[memory] recall_max must be a whole number, got '{}'",
+              value.trim()
+            ))
+          })?
+        }
+        other => {
+          return Err(Error::msg(format!(
+            "[memory] unknown setting '{}' (known: enabled, recall_max)",
+            other
+          )));
+        }
+      }
+    }
+  }
+  if let Some(block) = sections.predicates {
+    let mut predicates: Vec<(String, String)> = Vec::new();
+    for line in clean_ini_block(&block).lines() {
+      let Some((name, inverse)) = line.split_once('=') else {
+        continue;
+      };
+      let name = name.trim().to_lowercase();
+      let inverse = inverse.trim().to_lowercase();
+      if name.is_empty() {
+        return Err(Error::msg(format!(
+          "[predicates] a line has no predicate before '=': '{}'",
+          line
+        )));
+      }
+      if predicates.iter().any(|(n, _)| *n == name) {
+        return Err(Error::msg(format!(
+          "[predicates] predicate '{}' is listed twice",
+          name
+        )));
+      }
+      predicates.push((name, inverse));
+    }
+    if predicates.is_empty() {
+      return Err(Error::msg(
+        "[predicates] is empty: list `predicate = inverse` lines, or remove the section to use the defaults",
+      ));
+    }
+    m.predicates = predicates;
+  }
+  Ok(m)
+}
+
+fn parse_bool(value: &str) -> Option<bool> {
+  match value.trim().to_ascii_lowercase().as_str() {
+    "true" | "yes" | "on" | "1" => Some(true),
+    "false" | "no" | "off" | "0" => Some(false),
+    _ => None,
+  }
+}
+
+/// The `[memory]` and `[predicates]` sections with their defaults, as written
+/// into a fresh settings file (and shown in the repo's `settings` template).
+pub fn default_memory_sections() -> String {
+  let mut out = String::from(
+    "[memory]\n\
+     # Long-term memory: facts extracted from each conversation turn, recalled\n\
+     # by meaning before the next reply.\n\
+     enabled = true\n\
+     # Memories injected into the system prompt per turn.\n\
+     recall_max = 3\n\
+     \n\
+     [predicates]\n\
+     # predicate = inverse. The LLM may only use these predicates when it stores\n\
+     # a memory (subject, predicate, object); the inverse phrases the same fact\n\
+     # from the object's side, and both are searchable with\n\
+     # --get-memories-by-predicate. Edit, add or remove lines freely.\n",
+  );
+  for (predicate, inverse) in crate::memory::DEFAULT_PREDICATES {
+    out.push_str(predicate);
+    out.push_str(" = ");
+    out.push_str(inverse);
+    out.push('\n');
+  }
+  out
 }
 
 /// Parse the `[general]` section of a settings file (defaults when absent).
@@ -1580,7 +1727,8 @@ pub fn ensure_settings_file() -> Result<(), Error> {
   if settings_path.exists() {
     return Ok(());
   }
-  let content = r#"[general]
+  let content = format!(
+    "[general]
 selected_agent = main agent
 
 [daemon]
@@ -1588,7 +1736,10 @@ llm_background_ptt_combo = ctrl+alt+a
 tts_background_combo = ctrl+alt+r
 stt_and_paste_background_ptt_combo = ctrl+alt+s
 llm_background_reset = ctrl+q
-"#;
+
+{}",
+    default_memory_sections()
+  );
   let mut file = File::create(&settings_path)?;
   file.write_all(content.as_bytes())?;
   Ok(())
@@ -2316,6 +2467,7 @@ fn validate_tools(tools: &[String]) -> Result<(), std::io::Error> {
     "search".to_string(),
     "apply_patch".to_string(),
     "store_memory".to_string(),
+    "forget_memory".to_string(),
     "remember".to_string(),
   ];
   // Add dynamically loaded HTTP request tool names
@@ -2374,5 +2526,53 @@ mod voice_speed_tests {
   fn genuinely_out_of_range_is_still_rejected() {
     assert!(validate_voice_speed(0.5).is_err());
     assert!(validate_voice_speed(1.9).is_err());
+  }
+}
+
+#[cfg(test)]
+mod memory_settings_tests {
+  use super::*;
+
+  #[test]
+  fn defaults_when_sections_absent() {
+    let m = parse_memory_settings("[general]\nselected_agent = x\n").unwrap();
+    assert_eq!(m, MemorySettings::default());
+    assert!(m.enabled);
+    assert_eq!(m.recall_max, 3);
+    assert_eq!(m.predicates.len(), crate::memory::DEFAULT_PREDICATES.len());
+  }
+
+  #[test]
+  fn parses_memory_and_predicates() {
+    let text = "[memory]\nenabled = no\nrecall_max = 5\n\n[predicates]\n# comment\nSaid = was said BY\nlives in = is home of\nis =\n";
+    let m = parse_memory_settings(text).unwrap();
+    assert!(!m.enabled);
+    assert_eq!(m.recall_max, 5);
+    assert_eq!(
+      m.predicates,
+      vec![
+        ("said".to_string(), "was said by".to_string()),
+        ("lives in".to_string(), "is home of".to_string()),
+        ("is".to_string(), String::new()),
+      ]
+    );
+    // the sections are known: not reported as unknown headers
+    assert!(split_leading_sections(text).unknown.is_empty());
+  }
+
+  #[test]
+  fn rejects_bad_values() {
+    assert!(parse_memory_settings("[memory]\nenabled = maybe\n").is_err());
+    assert!(parse_memory_settings("[memory]\nrecall_max = many\n").is_err());
+    assert!(parse_memory_settings("[memory]\nrecal_max = 2\n").is_err());
+    assert!(parse_memory_settings("[predicates]\nsaid = a\nsaid = b\n").is_err());
+    assert!(parse_memory_settings("[predicates]\n= inverse only\n").is_err());
+    assert!(parse_memory_settings("[predicates]\n# nothing\n").is_err());
+  }
+
+  #[test]
+  fn default_sections_round_trip() {
+    let m = parse_memory_settings(&default_memory_sections()).unwrap();
+    assert_eq!(m, MemorySettings::default());
   }
 }

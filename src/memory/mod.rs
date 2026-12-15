@@ -1,0 +1,935 @@
+// ------------------------------------------------------------------
+//  Memory
+// ------------------------------------------------------------------
+//
+// Long-term memory: knowledge units (subject / predicate / object, optional
+// location, timestamp), each with a sentence embedding from `embedding.rs`.
+// Everything is binary on disk, under `~/.vtmate/memory/`:
+//
+//   store/                 sled database
+//     units                id (u64 BE)              -> bincode(KnowledgeUnit)
+//     embeddings           id (u64 BE)              -> f32 little-endian bytes
+//     idx_subject          lower(value) 0x00 id BE  -> (empty)   exact lookups,
+//     idx_predicate        ...                                   case-insensitive,
+//     idx_object           ...                                   prefix scan per
+//     idx_location         ...                                   value
+//     meta                 "next_id" -> u64 BE, "dim" -> u64 BE
+//   index.hnsw.graph       HNSW graph over the embeddings (hnsw_rs dump), cosine
+//   index.hnsw.data        distance; reloaded at open, rebuilt from `embeddings`
+//                          when missing or out of step with `units`
+//   embedding-model/       ONNX model + tokenizer (assets.rs)
+//
+// The store is opened once per process (`with_memory`); sled holds an exclusive
+// lock, so a second vtmate process cannot open it while the first runs.
+
+use crossbeam_channel::Sender;
+use hnsw_rs::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
+
+// API
+// ------------------------------------------------------------------
+
+pub mod extraction;
+
+pub static TX_UI: OnceLock<Sender<String>> = OnceLock::new();
+
+/// Cosine distance (1 - cos) above which a neighbour is not relevant. e5
+/// similarities cluster high, so this is deliberately tight; `--query-memory`
+/// prints distances to help tune it.
+pub const RECALL_MAX_DISTANCE: f32 = 0.25;
+/// Neighbours farther than this from the best hit are dropped even under the cap.
+pub const RECALL_RELATIVE_MARGIN: f32 = 0.08;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Predicate {
+  pub name: String,
+  pub inverse: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct KnowledgeUnit {
+  pub subject: String,
+  pub predicate: Predicate,
+  pub object: String,
+  pub location: Option<String>,
+  pub timestamp: SystemTime,
+}
+
+impl KnowledgeUnit {
+  /// The text that is embedded for semantic retrieval.
+  pub fn embedding_text(&self) -> String {
+    let mut text = format!("{} {} {}", self.subject, self.predicate.name, self.object);
+    if let Some(loc) = self.location.as_deref().filter(|l| !l.trim().is_empty()) {
+      text.push_str(" in ");
+      text.push_str(loc);
+    }
+    text
+  }
+}
+
+/// A unit returned by semantic search, with its cosine distance (0 = identical).
+#[derive(Clone, Debug)]
+pub struct Recalled {
+  pub distance: f32,
+  pub unit: KnowledgeUnit,
+}
+
+/// Outcome of `Memory::store`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stored {
+  /// A new unit was written under this id.
+  New(u64),
+  /// The same subject / predicate / object (case-insensitive) already existed:
+  /// its timestamp, and its location when one was given, were refreshed instead.
+  Refreshed(u64),
+}
+
+pub struct Memory {
+  dir: PathBuf,
+  db: sled::Db,
+  units: sled::Tree,
+  embeddings: sled::Tree,
+  idx_subject: sled::Tree,
+  idx_predicate: sled::Tree,
+  idx_object: sled::Tree,
+  idx_location: sled::Tree,
+  meta: sled::Tree,
+  next_id: u64,
+  dim: Option<usize>,
+  hnsw: Hnsw<'static, f32, DistCosine>,
+  /// True while `hnsw` is the graph reloaded from disk. hnsw_rs does not
+  /// promise a reloaded graph accepts inserts, so it is rebuilt from the
+  /// `embeddings` tree before the first store of the process.
+  hnsw_reloaded: bool,
+}
+
+impl Memory {
+  /// Open (or create) the store in `dir`, reloading or rebuilding the HNSW graph.
+  pub fn open(dir: &Path) -> anyhow::Result<Self> {
+    std::fs::create_dir_all(dir)?;
+    let db = sled::open(dir.join("store"))?;
+    let units = db.open_tree("units")?;
+    let embeddings = db.open_tree("embeddings")?;
+    let idx_subject = db.open_tree("idx_subject")?;
+    let idx_predicate = db.open_tree("idx_predicate")?;
+    let idx_object = db.open_tree("idx_object")?;
+    let idx_location = db.open_tree("idx_location")?;
+    let meta = db.open_tree("meta")?;
+    let next_id = meta.get(META_NEXT_ID)?.map(|v| be_u64(&v)).unwrap_or(0);
+    let dim = meta.get(META_DIM)?.map(|v| be_u64(&v) as usize);
+    let hnsw = Self::empty_hnsw(units.len());
+    let mut memory = Memory {
+      dir: dir.to_path_buf(),
+      db,
+      units,
+      embeddings,
+      idx_subject,
+      idx_predicate,
+      idx_object,
+      idx_location,
+      meta,
+      next_id,
+      dim,
+      hnsw,
+      hnsw_reloaded: false,
+    };
+    memory.load_hnsw();
+    Ok(memory)
+  }
+
+  pub fn len(&self) -> usize {
+    self.units.len()
+  }
+
+  pub fn is_empty(&self) -> bool {
+    self.units.is_empty()
+  }
+
+  /// Embedding dimension of the stored vectors, once anything is stored.
+  pub fn dim(&self) -> Option<usize> {
+    self.dim
+  }
+
+  /// Persist a unit with its embedding, or refresh the existing unit that states
+  /// the same fact (see `Stored`).
+  pub fn store(&mut self, unit: KnowledgeUnit, embedding: Vec<f32>) -> anyhow::Result<Stored> {
+    anyhow::ensure!(!embedding.is_empty(), "empty embedding");
+
+    // Same fact already stored? (`find` also matches a predicate's inverse, so
+    // the name is compared again here.)
+    let same_fact = self
+      .find(&unit.subject, Some(&unit.predicate.name), Some(&unit.object))
+      .into_iter()
+      .find(|(_, u)| normalize(&u.predicate.name) == normalize(&unit.predicate.name));
+    if let Some((id, mut existing)) = same_fact {
+      existing.timestamp = unit.timestamp;
+      if let Some(loc) = unit.location.as_deref().filter(|l| !l.trim().is_empty()) {
+        if existing.location.as_deref() != Some(loc) {
+          if let Some(old) = existing.location.as_deref().filter(|l| !l.trim().is_empty()) {
+            self.idx_location.remove(index_key(old, id))?;
+          }
+          self.idx_location.insert(index_key(loc, id), Vec::new())?;
+          existing.location = Some(loc.to_string());
+        }
+      }
+      self.units.insert(id_key(id), bincode::serialize(&existing)?)?;
+      self.db.flush()?;
+      return Ok(Stored::Refreshed(id));
+    }
+
+    match self.dim {
+      Some(d) if d != embedding.len() => anyhow::bail!(
+        "embedding has {} dimensions but the store holds {}-dimensional vectors",
+        embedding.len(),
+        d
+      ),
+      Some(_) => {}
+      None => {
+        self
+          .meta
+          .insert(META_DIM, (embedding.len() as u64).to_be_bytes().to_vec())?;
+        self.dim = Some(embedding.len());
+      }
+    }
+
+    let id = self.next_id;
+    self.units.insert(id_key(id), bincode::serialize(&unit)?)?;
+    self
+      .embeddings
+      .insert(id_key(id), embedding_bytes(&embedding))?;
+    self
+      .idx_subject
+      .insert(index_key(&unit.subject, id), Vec::new())?;
+    self
+      .idx_predicate
+      .insert(index_key(&unit.predicate.name, id), Vec::new())?;
+    // The inverse is the same relation seen from the object: searchable too.
+    if !unit.predicate.inverse.trim().is_empty() {
+      self
+        .idx_predicate
+        .insert(index_key(&unit.predicate.inverse, id), Vec::new())?;
+    }
+    self
+      .idx_object
+      .insert(index_key(&unit.object, id), Vec::new())?;
+    if let Some(loc) = unit.location.as_deref().filter(|l| !l.trim().is_empty()) {
+      self.idx_location.insert(index_key(loc, id), Vec::new())?;
+    }
+    self.next_id = id + 1;
+    self
+      .meta
+      .insert(META_NEXT_ID, self.next_id.to_be_bytes().to_vec())?;
+    self.db.flush()?;
+
+    if self.hnsw_reloaded {
+      // Picks up the embedding just written, and dumps the fresh graph.
+      self.rebuild_hnsw();
+    } else {
+      self.hnsw.insert((&embedding, id as usize));
+      self.dump_hnsw();
+    }
+
+    if let Some(sender) = TX_UI.get() {
+      let _ = sender.send(format!(
+        "line|🧠 Memory saved: {} {} {}",
+        unit.subject, unit.predicate.name, unit.object
+      ));
+    }
+    Ok(Stored::New(id))
+  }
+
+  /// Units about `subject`, optionally narrowed by predicate and object, all
+  /// matched exactly and case-insensitively through the indexes.
+  pub fn find(
+    &self,
+    subject: &str,
+    predicate: Option<&str>,
+    object: Option<&str>,
+  ) -> Vec<(u64, KnowledgeUnit)> {
+    let by_predicate: Option<HashSet<u64>> =
+      predicate.map(|p| Self::ids_with_value(&self.idx_predicate, p).into_iter().collect());
+    let by_object: Option<HashSet<u64>> =
+      object.map(|o| Self::ids_with_value(&self.idx_object, o).into_iter().collect());
+    Self::ids_with_value(&self.idx_subject, subject)
+      .into_iter()
+      .filter(|id| by_predicate.as_ref().map_or(true, |s| s.contains(id)))
+      .filter(|id| by_object.as_ref().map_or(true, |s| s.contains(id)))
+      .filter_map(|id| self.unit(id).map(|u| (id, u)))
+      .collect()
+  }
+
+  /// Delete units by id. Returns the removed units. hnsw_rs cannot delete a
+  /// point, so the graph is rebuilt once from what remains.
+  pub fn remove_many(&mut self, ids: &[u64]) -> anyhow::Result<Vec<KnowledgeUnit>> {
+    let mut removed = Vec::new();
+    for &id in ids {
+      let Some(unit) = self.unit(id) else {
+        continue;
+      };
+      self.units.remove(id_key(id))?;
+      self.embeddings.remove(id_key(id))?;
+      self.idx_subject.remove(index_key(&unit.subject, id))?;
+      self
+        .idx_predicate
+        .remove(index_key(&unit.predicate.name, id))?;
+      if !unit.predicate.inverse.trim().is_empty() {
+        self
+          .idx_predicate
+          .remove(index_key(&unit.predicate.inverse, id))?;
+      }
+      self.idx_object.remove(index_key(&unit.object, id))?;
+      if let Some(loc) = unit.location.as_deref().filter(|l| !l.trim().is_empty()) {
+        self.idx_location.remove(index_key(loc, id))?;
+      }
+      removed.push(unit);
+    }
+    if !removed.is_empty() {
+      self.db.flush()?;
+      self.rebuild_hnsw();
+    }
+    Ok(removed)
+  }
+
+  /// Every unit, oldest first.
+  pub fn all(&self) -> Vec<KnowledgeUnit> {
+    self
+      .units
+      .iter()
+      .filter_map(|item| item.ok())
+      .filter_map(|(_, v)| bincode::deserialize(&v).ok())
+      .collect()
+  }
+
+  /// Exact, case-insensitive lookups through the inverted indexes.
+  pub fn get_by_subject(&self, subject: &str) -> Vec<KnowledgeUnit> {
+    self.units_for(Self::ids_with_value(&self.idx_subject, subject))
+  }
+
+  pub fn get_by_predicate(&self, predicate: &str) -> Vec<KnowledgeUnit> {
+    self.units_for(Self::ids_with_value(&self.idx_predicate, predicate))
+  }
+
+  pub fn get_by_object(&self, object: &str) -> Vec<KnowledgeUnit> {
+    self.units_for(Self::ids_with_value(&self.idx_object, object))
+  }
+
+  pub fn get_by_location(&self, location: &str) -> Vec<KnowledgeUnit> {
+    self.units_for(Self::ids_with_value(&self.idx_location, location))
+  }
+
+  /// The `k` nearest units to `embedding`, closest first, with distances.
+  pub fn search(&self, embedding: &[f32], k: usize) -> Vec<Recalled> {
+    if k == 0 || self.is_empty() {
+      return vec![];
+    }
+    if let Some(d) = self.dim {
+      if d != embedding.len() {
+        crate::log::log(
+          "warning",
+          &format!(
+            "memory: query embedding has {} dimensions, store holds {}; skipping search",
+            embedding.len(),
+            d
+          ),
+        );
+        return vec![];
+      }
+    }
+    let k = k.min(self.len());
+    let mut hits: Vec<Recalled> = self
+      .hnsw
+      .search(embedding, k, k.max(64))
+      .into_iter()
+      .filter_map(|n| {
+        self.unit(n.d_id as u64).map(|unit| Recalled {
+          distance: n.distance,
+          unit,
+        })
+      })
+      .collect();
+    hits.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+    hits
+  }
+
+  /// Up to `max` units relevant to `embedding`: nearest neighbours under
+  /// `RECALL_MAX_DISTANCE` and within `RECALL_RELATIVE_MARGIN` of the best hit.
+  pub fn recall(&self, embedding: &[f32], max: usize) -> Vec<Recalled> {
+    let hits = self.search(embedding, (max * 3).max(10));
+    let Some(best) = hits.first().map(|h| h.distance) else {
+      return vec![];
+    };
+    hits
+      .into_iter()
+      .filter(|h| h.distance <= RECALL_MAX_DISTANCE && h.distance <= best + RECALL_RELATIVE_MARGIN)
+      .take(max)
+      .collect()
+  }
+
+  /// One plain-text line per unit, readable by both the LLM and a human:
+  /// `David said hello (in Madrid, 2026-09-17 11:50)`.
+  pub fn build_context_from_units(units: &[KnowledgeUnit]) -> String {
+    units
+      .iter()
+      .map(|unit| {
+        let when = chrono::DateTime::<chrono::Local>::from(unit.timestamp)
+          .format("%Y-%m-%d %H:%M")
+          .to_string();
+        let where_when = match &unit.location {
+          Some(loc) if !loc.trim().is_empty() => format!("in {}, {}", loc, when),
+          _ => when,
+        };
+        format!(
+          "{} {} {} ({})",
+          unit.subject, unit.predicate.name, unit.object, where_when
+        )
+      })
+      .collect::<Vec<_>>()
+      .join("\n")
+  }
+
+  // PRIVATE
+  // ----------------------------------------------------------------
+
+  fn empty_hnsw(expected: usize) -> Hnsw<'static, f32, DistCosine> {
+    let expected = expected.max(1000);
+    let max_layer = 16.min(((expected as f32).ln().trunc() as usize).max(1));
+    Hnsw::new(
+      HNSW_MAX_NB_CONNECTION,
+      expected,
+      max_layer,
+      HNSW_EF_CONSTRUCTION,
+      DistCosine {},
+    )
+  }
+
+  fn graph_files(&self) -> (PathBuf, PathBuf) {
+    (
+      self.dir.join(format!("{HNSW_BASENAME}.hnsw.graph")),
+      self.dir.join(format!("{HNSW_BASENAME}.hnsw.data")),
+    )
+  }
+
+  /// Reload the dumped graph when it matches the store, else rebuild it.
+  fn load_hnsw(&mut self) {
+    let count = self.len();
+    let (graph, data) = self.graph_files();
+    if count > 0 && graph.exists() && data.exists() {
+      // Check the dump header first: `load_hnsw` is not guaranteed to fail
+      // gracefully on a file that is not a dump at all.
+      let header_ok = std::fs::File::open(&graph)
+        .map_err(|e| e.to_string())
+        .and_then(|f| {
+          let mut reader = std::io::BufReader::new(f);
+          hnsw_rs::hnswio::load_description(&mut reader).map_err(|e| e.to_string())
+        });
+      if let Err(e) = header_ok {
+        crate::log::log(
+          "warning",
+          &format!("memory: HNSW dump unreadable, rebuilding: {e}"),
+        );
+        self.rebuild_hnsw();
+        return;
+      }
+      // The reloaded graph borrows its loader; leaking one small struct per
+      // process is the price of a 'static graph.
+      let loader: &'static mut HnswIo = Box::leak(Box::new(HnswIo::new(&self.dir, HNSW_BASENAME)));
+      match loader.load_hnsw::<f32, DistCosine>() {
+        Ok(hnsw) if hnsw.get_nb_point() == count => {
+          self.hnsw = hnsw;
+          self.hnsw_reloaded = true;
+          return;
+        }
+        Ok(hnsw) => crate::log::log(
+          "warning",
+          &format!(
+            "memory: HNSW dump has {} points but the store has {}; rebuilding",
+            hnsw.get_nb_point(),
+            count
+          ),
+        ),
+        Err(e) => crate::log::log(
+          "warning",
+          &format!("memory: could not reload HNSW dump, rebuilding: {e}"),
+        ),
+      }
+    }
+    self.rebuild_hnsw();
+  }
+
+  /// Fresh graph from the `embeddings` tree, dumped to disk when non-empty.
+  fn rebuild_hnsw(&mut self) {
+    let hnsw = Self::empty_hnsw(self.len());
+    for item in self.embeddings.iter() {
+      match item {
+        Ok((k, v)) => hnsw.insert((&embedding_from_bytes(&v), be_u64(&k) as usize)),
+        Err(e) => crate::log::log("warning", &format!("memory: unreadable embedding: {e}")),
+      }
+    }
+    self.hnsw = hnsw;
+    self.hnsw_reloaded = false;
+    if self.is_empty() {
+      let (graph, data) = self.graph_files();
+      let _ = std::fs::remove_file(graph);
+      let _ = std::fs::remove_file(data);
+    } else {
+      self.dump_hnsw();
+    }
+  }
+
+  fn dump_hnsw(&self) {
+    if let Err(e) = self.hnsw.file_dump(&self.dir, HNSW_BASENAME) {
+      crate::log::log(
+        "warning",
+        &format!("memory: could not write HNSW dump (will rebuild next start): {e}"),
+      );
+    }
+  }
+
+  fn unit(&self, id: u64) -> Option<KnowledgeUnit> {
+    self
+      .units
+      .get(id_key(id))
+      .ok()
+      .flatten()
+      .and_then(|v| bincode::deserialize(&v).ok())
+  }
+
+  fn units_for(&self, ids: Vec<u64>) -> Vec<KnowledgeUnit> {
+    ids.into_iter().filter_map(|id| self.unit(id)).collect()
+  }
+
+  fn ids_with_value(tree: &sled::Tree, value: &str) -> Vec<u64> {
+    tree
+      .scan_prefix(index_prefix(value))
+      .filter_map(|item| item.ok())
+      .filter_map(|(k, _)| id_from_index_key(&k))
+      .collect()
+  }
+}
+
+/// The process-wide store (`~/.vtmate/memory`), opened on first use.
+pub fn with_memory<R>(f: impl FnOnce(&mut Memory) -> anyhow::Result<R>) -> anyhow::Result<R> {
+  let mut guard = MEMORY
+    .get_or_init(|| Mutex::new(None))
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner());
+  if guard.is_none() {
+    *guard = Some(Memory::open(&memory_dir())?);
+  }
+  f(guard.as_mut().expect("memory opened above"))
+}
+
+/// `~/.vtmate/memory`, or the VTMATE_MEMORY_DIRECTORY environment variable.
+pub fn memory_dir() -> PathBuf {
+  if let Some(dir) = std::env::var_os("VTMATE_MEMORY_DIRECTORY") {
+    return PathBuf::from(dir);
+  }
+  crate::util::get_user_home_path()
+    .unwrap_or_else(|| PathBuf::from("."))
+    .join(".vtmate")
+    .join("memory")
+}
+
+/// Predicates the LLM may store memories with when the settings file has no
+/// `[predicates]` section: `(predicate, inverse)`. The inverse phrases the same
+/// fact from the object's side ("Ana wanted coffee" / "coffee was wanted by Ana").
+/// Event predicates first, then states, which plain facts about a person need.
+pub const DEFAULT_PREDICATES: &[(&str, &str)] = &[
+  // events
+  ("believed", "was believed by"),
+  ("assumed", "was assumed by"),
+  ("made", "was made by"),
+  ("saw", "was seen by"),
+  ("said", "was said by"),
+  ("said to", "was told by"),
+  ("failed at", "was a failure of"),
+  ("wanted", "was wanted by"),
+  ("thought", "was thought by"),
+  ("asked about", "was asked about by"),
+  ("planned", "was planned by"),
+  ("requested", "was requested by"),
+  ("ordered", "was ordered by"),
+  ("complained about", "was complained about by"),
+  ("occurred at", "was the scene of"),
+  ("created", "was created by"),
+  ("met with", "met with"),
+  ("destroyed", "was destroyed by"),
+  ("modified", "was modified by"),
+  ("examined", "was examined by"),
+  ("inspected", "was inspected by"),
+  ("evaluated", "was evaluated by"),
+  ("tested", "was tested by"),
+  ("analyzed", "was analyzed by"),
+  ("calculated", "was calculated by"),
+  ("estimated", "was estimated by"),
+  ("predicted", "was predicted by"),
+  ("performed", "was performed by"),
+  ("executed", "was executed by"),
+  ("completed", "was completed by"),
+  ("succeeded at", "was a success of"),
+  ("confirmed", "was confirmed by"),
+  ("approved", "was approved by"),
+  ("denied", "was denied by"),
+  ("received", "was received by"),
+  ("sent", "was sent by"),
+  ("delivered", "was delivered by"),
+  ("communicated", "was communicated by"),
+  ("informed", "was informed by"),
+  ("informed about", "was informed about by"),
+  ("questioned", "was questioned by"),
+  ("inquired about", "was inquired about by"),
+  ("participated in", "had as participant"),
+  ("attended", "was attended by"),
+  ("presented", "was presented by"),
+  ("displayed", "was displayed by"),
+  ("demonstrated", "was demonstrated by"),
+  // states
+  ("is", "describes"),
+  ("is called", "is the name of"),
+  ("has", "belongs to"),
+  ("owns", "is owned by"),
+  ("likes", "is liked by"),
+  ("dislikes", "is disliked by"),
+  ("prefers", "is preferred by"),
+  ("is interested in", "interests"),
+  ("knows", "is known by"),
+  ("needs", "is needed by"),
+  ("uses", "is used by"),
+  ("lives in", "is home of"),
+  ("was born in", "is the birthplace of"),
+  ("works at", "employs"),
+  ("works as", "is the occupation of"),
+  ("studies", "is studied by"),
+  ("speaks", "is spoken by"),
+  ("is married to", "is married to"),
+  ("is friends with", "is friends with"),
+  ("is related to", "is related to"),
+];
+
+/// Install the `[memory]` / `[predicates]` settings for the process. Later
+/// calls are ignored; without a call, `MemorySettings::default()` applies.
+pub fn configure(settings: crate::config::MemorySettings) {
+  let _ = SETTINGS.set(settings);
+}
+
+pub fn settings() -> &'static crate::config::MemorySettings {
+  SETTINGS.get_or_init(crate::config::MemorySettings::default)
+}
+
+/// Names the LLM may pick from, in settings order.
+pub fn predicate_names() -> Vec<String> {
+  settings().predicates.iter().map(|(p, _)| p.clone()).collect()
+}
+
+/// The configured predicate called `name` (case-insensitive), with its inverse.
+pub fn predicate(name: &str) -> Option<Predicate> {
+  let wanted = name.trim().to_lowercase();
+  settings()
+    .predicates
+    .iter()
+    .find(|(p, _)| *p == wanted)
+    .map(|(p, i)| Predicate {
+      name: p.clone(),
+      inverse: i.clone(),
+    })
+}
+
+/// Embed and store a unit, or refresh the existing one stating the same fact.
+/// Errors when the embedding model or the store is unavailable.
+pub fn remember_unit(unit: KnowledgeUnit) -> anyhow::Result<Stored> {
+  let embedding = crate::embedding::embed_passage(&unit.embedding_text())?;
+  with_memory(|m| m.store(unit, embedding))
+}
+
+/// Delete the units about `subject`, optionally narrowed by predicate and
+/// object. Returns what was removed.
+pub fn forget_units(
+  subject: &str,
+  predicate: Option<&str>,
+  object: Option<&str>,
+) -> anyhow::Result<Vec<KnowledgeUnit>> {
+  with_memory(|m| {
+    let ids: Vec<u64> = m
+      .find(subject, predicate, object)
+      .into_iter()
+      .map(|(id, _)| id)
+      .collect();
+    m.remove_many(&ids)
+  })
+}
+
+/// Up to `max` memories relevant to `query`. Cheap when nothing is stored:
+/// the embedding model is only consulted once there is something to search.
+pub fn recall_text(query: &str, max: usize) -> anyhow::Result<Vec<Recalled>> {
+  if max == 0 || query.trim().is_empty() || !with_memory(|m| Ok(!m.is_empty()))? {
+    return Ok(vec![]);
+  }
+  let embedding = crate::embedding::embed_query(query)?;
+  with_memory(|m| Ok(m.recall(&embedding, max)))
+}
+
+/// Appends up to `[memory] recall_max` memories relevant to `user_text` to the
+/// system prompt as a short "What you remember" section. Returns the prompt
+/// unchanged when memory is disabled, nothing relevant is stored, or memory is
+/// unavailable (the failure is logged).
+pub fn augment_system_prompt(system_prompt: String, user_text: &str) -> String {
+  let cfg = settings();
+  if !cfg.enabled {
+    return system_prompt;
+  }
+  let recalled = match recall_text(user_text, cfg.recall_max) {
+    Ok(r) => r,
+    Err(e) => {
+      crate::log::log("warning", &format!("memory: recall failed: {e:#}"));
+      return system_prompt;
+    }
+  };
+  if recalled.is_empty() {
+    return system_prompt;
+  }
+  crate::log::log(
+    "debug",
+    &format!(
+      "memory: injecting {} memorie(s) into the system prompt (distances {:?})",
+      recalled.len(),
+      recalled.iter().map(|r| r.distance).collect::<Vec<_>>()
+    ),
+  );
+  let units: Vec<KnowledgeUnit> = recalled.into_iter().map(|r| r.unit).collect();
+  let mut prompt = system_prompt;
+  prompt.push_str(
+    "\n\nWhat you remember from earlier conversations (each line: who did what, where, when):\n",
+  );
+  for line in Memory::build_context_from_units(&units).lines() {
+    prompt.push_str("- ");
+    prompt.push_str(line);
+    prompt.push('\n');
+  }
+  prompt
+}
+
+// PRIVATE
+// ------------------------------------------------------------------
+
+static MEMORY: OnceLock<Mutex<Option<Memory>>> = OnceLock::new();
+static SETTINGS: OnceLock<crate::config::MemorySettings> = OnceLock::new();
+
+const META_NEXT_ID: &[u8] = b"next_id";
+const META_DIM: &[u8] = b"dim";
+const HNSW_BASENAME: &str = "index";
+const HNSW_MAX_NB_CONNECTION: usize = 16;
+const HNSW_EF_CONSTRUCTION: usize = 200;
+
+fn id_key(id: u64) -> [u8; 8] {
+  id.to_be_bytes()
+}
+
+fn be_u64(bytes: &[u8]) -> u64 {
+  let mut buf = [0u8; 8];
+  let n = bytes.len().min(8);
+  buf[8 - n..].copy_from_slice(&bytes[bytes.len() - n..]);
+  u64::from_be_bytes(buf)
+}
+
+fn normalize(value: &str) -> String {
+  value.trim().to_lowercase()
+}
+
+/// `lower(value) 0x00`: the prefix shared by every index key of one value.
+fn index_prefix(value: &str) -> Vec<u8> {
+  let mut key = normalize(value).into_bytes();
+  key.push(0);
+  key
+}
+
+fn index_key(value: &str, id: u64) -> Vec<u8> {
+  let mut key = index_prefix(value);
+  key.extend_from_slice(&id.to_be_bytes());
+  key
+}
+
+fn id_from_index_key(key: &[u8]) -> Option<u64> {
+  (key.len() >= 8).then(|| be_u64(&key[key.len() - 8..]))
+}
+
+fn embedding_bytes(v: &[f32]) -> Vec<u8> {
+  v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+fn embedding_from_bytes(bytes: &[u8]) -> Vec<f32> {
+  bytes
+    .chunks_exact(4)
+    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+    .collect()
+}
+
+// TESTS
+// ------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn temp_dir() -> PathBuf {
+    std::env::temp_dir().join(format!("vtmate-memory-test-{}", uuid::Uuid::new_v4()))
+  }
+
+  fn unit(subject: &str, predicate: &str, object: &str, location: Option<&str>) -> KnowledgeUnit {
+    KnowledgeUnit {
+      subject: subject.into(),
+      predicate: Predicate {
+        name: predicate.into(),
+        inverse: format!("was {predicate} by"),
+      },
+      object: object.into(),
+      location: location.map(Into::into),
+      timestamp: SystemTime::now(),
+    }
+  }
+
+  fn normalized(v: [f32; 3]) -> Vec<f32> {
+    let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    v.iter().map(|x| x / n).collect()
+  }
+
+  #[test]
+  fn store_lookup_search_and_reopen() {
+    let dir = temp_dir();
+    {
+      let mut m = Memory::open(&dir).unwrap();
+      assert!(m.is_empty());
+      m.store(unit("David", "said", "hello", Some("Madrid")), normalized([1.0, 0.0, 0.0])).unwrap();
+      m.store(unit("Ana", "wanted", "coffee", None), normalized([0.0, 1.0, 0.0])).unwrap();
+      m.store(unit("david", "planned", "a trip", Some("madrid")), normalized([0.9, 0.1, 0.0])).unwrap();
+      assert_eq!(m.len(), 3);
+      assert_eq!(m.dim(), Some(3));
+
+      // Inverted indexes: exact, case-insensitive.
+      assert_eq!(m.get_by_subject("DAVID").len(), 2);
+      assert_eq!(m.get_by_predicate("wanted")[0].object, "coffee");
+      assert_eq!(m.get_by_predicate("WAS wanted BY")[0].object, "coffee");
+      assert_eq!(m.get_by_object("hello").len(), 1);
+      assert_eq!(m.get_by_location("Madrid").len(), 2);
+      assert!(m.get_by_subject("nobody").is_empty());
+
+      // Semantic recall: the orthogonal unit is filtered out by distance.
+      let recalled = m.recall(&normalized([1.0, 0.0, 0.0]), 3);
+      assert_eq!(recalled.len(), 2);
+      assert_eq!(recalled[0].unit.object, "hello");
+      assert_eq!(recalled[1].unit.object, "a trip");
+      assert!(recalled[0].distance < 1e-5);
+
+      // Wrong dimension never reaches the graph.
+      assert!(m.search(&[1.0, 0.0], 3).is_empty());
+      assert!(m.store(unit("x", "y", "z", None), vec![1.0]).is_err());
+    }
+
+    // Reopen: data and the dumped graph come back, and storing after a reload works.
+    {
+      let mut m = Memory::open(&dir).unwrap();
+      assert_eq!(m.len(), 3);
+      assert!(m.hnsw_reloaded, "graph should be reloaded from the dump");
+      assert_eq!(m.hnsw.get_nb_point(), 3);
+      assert_eq!(m.search(&normalized([0.0, 1.0, 0.0]), 1)[0].unit.subject, "Ana");
+
+      m.store(unit("Ana", "said", "thanks", None), normalized([0.0, 0.9, 0.1])).unwrap();
+      assert!(!m.hnsw_reloaded);
+      assert_eq!(m.hnsw.get_nb_point(), 4);
+      assert_eq!(m.all().len(), 4);
+      assert_eq!(m.all()[3].object, "thanks");
+    }
+    {
+      let m = Memory::open(&dir).unwrap();
+      assert_eq!(m.len(), 4);
+      assert_eq!(m.hnsw.get_nb_point(), 4);
+      assert_eq!(m.search(&normalized([0.0, 1.0, 0.0]), 2).len(), 2);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn duplicates_refresh_and_forget_removes() {
+    let dir = temp_dir();
+    {
+      let mut m = Memory::open(&dir).unwrap();
+      let first = m
+        .store(unit("David", "lives in", "Madrid", None), normalized([1.0, 0.0, 0.0]))
+        .unwrap();
+      assert_eq!(first, Stored::New(0));
+
+      // Same fact, different case, a location this time, a later timestamp.
+      let mut again = unit("david", "Lives In", "madrid", Some("Spain"));
+      again.timestamp = SystemTime::now() + std::time::Duration::from_secs(60);
+      let later = again.timestamp;
+      let second = m.store(again, normalized([1.0, 0.0, 0.0])).unwrap();
+      assert_eq!(second, Stored::Refreshed(0));
+      assert_eq!(m.len(), 1);
+      let kept = &m.all()[0];
+      assert_eq!(kept.subject, "David", "original spelling is kept");
+      assert_eq!(kept.location.as_deref(), Some("Spain"));
+      assert_eq!(kept.timestamp, later);
+      assert_eq!(m.get_by_location("spain").len(), 1);
+
+      m.store(unit("David", "likes", "coffee", None), normalized([0.0, 1.0, 0.0])).unwrap();
+      m.store(unit("Ana", "likes", "tea", None), normalized([0.0, 0.0, 1.0])).unwrap();
+      assert_eq!(m.len(), 3);
+      assert_eq!(m.find("david", Some("likes"), None).len(), 1);
+      assert_eq!(m.find("david", None, None).len(), 2);
+      assert!(m.find("david", Some("likes"), Some("tea")).is_empty());
+
+      let ids: Vec<u64> = m.find("david", None, None).into_iter().map(|(id, _)| id).collect();
+      let removed = m.remove_many(&ids).unwrap();
+      assert_eq!(removed.len(), 2);
+      assert_eq!(m.len(), 1);
+      assert!(m.get_by_subject("David").is_empty());
+      assert!(m.get_by_predicate("lives in").is_empty());
+      assert!(m.get_by_location("Spain").is_empty());
+      assert_eq!(m.get_by_predicate("likes").len(), 1);
+      assert_eq!(m.hnsw.get_nb_point(), 1);
+      assert_eq!(m.search(&normalized([0.0, 0.0, 1.0]), 3)[0].unit.subject, "Ana");
+      assert!(m.remove_many(&[99]).unwrap().is_empty());
+    }
+    // After deletes the dump and the store still agree.
+    {
+      let mut m = Memory::open(&dir).unwrap();
+      assert_eq!(m.len(), 1);
+      assert_eq!(m.hnsw.get_nb_point(), 1);
+      let ids: Vec<u64> = m.find("ana", None, None).into_iter().map(|(id, _)| id).collect();
+      m.remove_many(&ids).unwrap();
+      assert!(m.is_empty());
+      let (graph, data) = m.graph_files();
+      assert!(!graph.exists() && !data.exists(), "empty store keeps no dump");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn stale_graph_is_rebuilt() {
+    let dir = temp_dir();
+    {
+      let mut m = Memory::open(&dir).unwrap();
+      m.store(unit("a", "b", "c", None), normalized([1.0, 0.0, 0.0])).unwrap();
+      m.store(unit("d", "e", "f", None), normalized([0.0, 1.0, 0.0])).unwrap();
+    }
+    let (graph, _) = Memory::open(&dir).unwrap().graph_files();
+    std::fs::write(&graph, b"garbage").unwrap();
+    let m = Memory::open(&dir).unwrap();
+    assert!(!m.hnsw_reloaded);
+    assert_eq!(m.hnsw.get_nb_point(), 2);
+    assert_eq!(m.search(&normalized([1.0, 0.0, 0.0]), 1)[0].unit.subject, "a");
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn index_keys_round_trip() {
+    let key = index_key("  Café Madrid ", 42);
+    assert!(key.starts_with(b"caf\xc3\xa9 madrid\0"));
+    assert_eq!(id_from_index_key(&key), Some(42));
+    assert_eq!(embedding_from_bytes(&embedding_bytes(&[1.5, -2.0])), vec![1.5, -2.0]);
+    assert_eq!(be_u64(&7u64.to_be_bytes()), 7);
+  }
+}

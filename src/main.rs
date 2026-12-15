@@ -35,6 +35,7 @@ mod tts;
 mod ui;
 mod util;
 mod memory;
+mod embedding;
 
 use crate::conversation::Command;
 
@@ -60,7 +61,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
   }
   crate::log::set_verbose(args.verbose || false);
   let _ = START_INSTANT.get_or_init(Instant::now);
-  let memory_path = memory::ensure_memory_path();
 
   // Ctrl-C handler to set should_exit flag
   let should_exit = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -134,6 +134,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
   assets::ensure_assets_env();
   assets::ensure_supertonic2_assets();
   assets::ensure_supertonic3_assets();
+  assets::ensure_memory_embedding_assets();
+  // long-term memory: load the sentence embedding model off the critical path
+  embedding::warm_up();
 
   // ---------------------------------------------------
   // setup thread communication channels
@@ -694,132 +697,16 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
   // CUDA error. crate::log's callback always writes errors to stderr.
   crate::log::install_ggml_log_callback();
 
-  if args.get_memories {
-    use crate::memory::Memory;
-    use std::path::Path;
-    let path = memory_path.as_str();
-    if Path::new(path).exists() {
-      let memory = Memory::load_from_file(path).expect("failed to load memory");
-      for v in memory.index_map.values() {
-        let unit = v.knowledge.clone();
-        let text = Memory::build_context_from_units(&[unit]);
-        println!("{}", text);
-      }
-    } else {
-      eprintln!("No memory file found");
-    }
-    process::exit(0);
+  // Memory inspection flags: print and exit.
+  if args.get_memories
+    || args.get_memories_by_subject.is_some()
+    || args.get_memories_by_predicate.is_some()
+    || args.get_memories_by_object.is_some()
+    || args.get_memories_by_location.is_some()
+    || args.query_memory.is_some()
+  {
+    process::exit(run_memory_cli(&args));
   }
-
-  // Get by subject
-  if let Some(subj) = args.get_memories_by_subject {
-    use crate::memory::Memory;
-    use std::path::Path;
-    let path = memory_path.as_str();
-    if !Path::new(path).exists() {
-      eprintln!("No memory file found");
-      process::exit(1);
-    }
-    let memory = Memory::load_from_file(path).expect("failed to load memory");
-    let results = memory.get_by_subject(&subj, None, None, None);
-    for unit in results {
-      let text = Memory::build_context_from_units(&[unit]);
-      println!("{}", text);
-    }
-    process::exit(0);
-  }
-
-  // Get by predicate
-  if let Some(pred) = args.get_memories_by_predicate {
-    use crate::memory::Memory;
-    use std::path::Path;
-    let path = memory_path.as_str();
-    if !Path::new(path).exists() {
-      eprintln!("No memory file found");
-      process::exit(1);
-    }
-    let memory = Memory::load_from_file(path).expect("failed to load memory");
-    let results = memory.get_by_predicate(&pred, None, None, None);
-    for unit in results {
-      let text = Memory::build_context_from_units(&[unit]);
-      println!("{}", text);
-    }
-    process::exit(0);
-  }
-
-  // Get by object
-  if let Some(obj) = args.get_memories_by_object {
-    use crate::memory::Memory;
-    use std::path::Path;
-    let path = memory_path.as_str();
-    if !Path::new(path).exists() {
-      eprintln!("No memory file found");
-      process::exit(1);
-    }
-    let memory = Memory::load_from_file(path).expect("failed to load memory");
-    let results = memory.get_by_object(&obj, None, None, None);
-    for unit in results {
-      let text = Memory::build_context_from_units(&[unit]);
-      println!("{}", text);
-    }
-    process::exit(0);
-  }
-
-  // Get by location
-  if let Some(loc) = args.get_memories_by_location {
-    use crate::memory::Memory;
-    use std::path::Path;
-    let path = memory_path.as_str();
-    if !Path::new(path).exists() {
-      eprintln!("No memory file found");
-      process::exit(1);
-    }
-    let memory = Memory::load_from_file(path).expect("failed to load memory");
-    let results = memory.get_by_location(&loc, None, None);
-    for unit in results {
-      let text = Memory::build_context_from_units(&[unit]);
-      println!("{}", text);
-    }
-    process::exit(0);
-  }
-
-  // Query memory
-  if let Some(query) = args.query_memory {
-    use crate::memory::Memory;
-    use std::path::Path;
-    let path = memory_path.as_str();
-    if !Path::new(path).exists() {
-      eprintln!("No memory file found");
-      process::exit(1);
-    }
-    let memory = Memory::load_from_file(path).expect("failed to load memory");
-    let top_k = memory.index_map.len();
-    let ef_search = 200;
-    let results = memory.query(&query, top_k, ef_search);
-    let cleaned_query = |s: &str| {
-      s.to_lowercase()
-        .replace(|c: char| !c.is_ascii_alphanumeric(), " ")
-    };
-    let cleaned_query_str = cleaned_query(&query);
-    let query_words: Vec<&str> = cleaned_query_str.split_whitespace().collect();
-    for unit in results {
-      let combined = format!(
-        "{} {} {} {}",
-        unit.subject,
-        unit.predicate.name,
-        unit.object,
-        unit.location.clone().unwrap_or_default()
-      );
-      let cleaned_combined = cleaned_query(&combined);
-      if query_words.iter().any(|w| cleaned_combined.contains(w)) {
-        let text = Memory::build_context_from_units(&[unit]);
-        println!("{}", text);
-      }
-    }
-    process::exit(0);
-  }
-
-
 
   // ---------------------------------------------------
   // Load Settings
@@ -828,6 +715,17 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
   let _ = config::ensure_settings_file();
   let _ = config::ensure_agents_file();
   let settings_path = config::resolve_settings_path()?;
+  // [memory] / [predicates]: memory switches and the predicates the LLM may store
+  match config::load_memory_settings(&settings_path) {
+    Ok(m) => memory::configure(m),
+    Err(e) => {
+      let _ = terminal::disable_raw_mode();
+      eprintln!("✗ Failed to load settings: {}", e);
+      util::EXIT_LINE_PRINTED.store(true, Ordering::Relaxed);
+      thread::sleep(Duration::from_millis(300));
+      util::terminate(1);
+    }
+  }
   let agents_path = config::resolve_agents_path(&args)?;
 
   // load and file settings, merge cli args and validate
@@ -886,22 +784,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
   let mut initial_prompt: Option<String> = None;
   let status_line = state.status_line.clone();
   let conversation_history = state.conversation_history.clone();
-
-  // Check if the LLM supports tool calls and set the global flag
-  let tools_supported_rt = tokio::runtime::Builder::new_current_thread()
-    .enable_all()
-    .build()
-    .unwrap();
-  let tools_supported = tools_supported_rt.block_on(crate::llm::supports_tool_calls(
-    &settings.model,
-    &settings.provider,
-    &settings.baseurl,
-  ))?;
-  crate::llm::TOOLS_SUPPORTED.set(tools_supported).ok();
-  log::log(
-    "info",
-    &format!("Model supports tools: {}", tools_supported),
-  );
 
   // ---------------------------------------------------
   // Thread: UI
@@ -1308,6 +1190,76 @@ fn run_clone_voice_cli(voice_name: &str, language: &str, wav_file: &str, ref_tex
       println!("\n\x1b[31m Voice cloning failed: {}\x1b[0m\n\n", e);
       crate::log::log("error", &format!("voice cloning failed: {}", e));
       util::terminate(1);
+    }
+  }
+}
+
+/// `--get-memories*` and `--query-memory`: print the matching units, one per
+/// line, and return the exit code. `--query-memory` lists the nearest units
+/// with their cosine distance (0 = identical) regardless of the recall
+/// threshold, so the threshold can be tuned against real data.
+fn run_memory_cli(args: &config::Args) -> i32 {
+  use crate::memory::{Memory, with_memory};
+
+  let lines: anyhow::Result<Vec<String>> = if let Some(query) = &args.query_memory {
+    crate::embedding::embed_query(query).and_then(|embedding| {
+      with_memory(|m| Ok(m.search(&embedding, 20))).map(|hits| {
+        hits
+          .into_iter()
+          .map(|h| {
+            format!(
+              "{:.3}  {}",
+              h.distance,
+              Memory::build_context_from_units(&[h.unit])
+            )
+          })
+          .collect()
+      })
+    })
+  } else {
+    with_memory(|m| {
+      Ok(if args.get_memories {
+        m.all()
+      } else if let Some(s) = &args.get_memories_by_subject {
+        m.get_by_subject(s)
+      } else if let Some(p) = &args.get_memories_by_predicate {
+        m.get_by_predicate(p)
+      } else if let Some(o) = &args.get_memories_by_object {
+        m.get_by_object(o)
+      } else if let Some(l) = &args.get_memories_by_location {
+        m.get_by_location(l)
+      } else {
+        vec![]
+      })
+    })
+    .map(|units| {
+      units
+        .into_iter()
+        .map(|u| Memory::build_context_from_units(&[u]))
+        .collect()
+    })
+  };
+
+  match lines {
+    Ok(lines) if lines.is_empty() => {
+      eprintln!("No matching memories");
+      0
+    }
+    Ok(lines) => {
+      if args.query_memory.is_some() {
+        eprintln!(
+          "distance  memory   (recall keeps distances <= {:.2})",
+          crate::memory::RECALL_MAX_DISTANCE
+        );
+      }
+      for line in lines {
+        println!("{line}");
+      }
+      0
+    }
+    Err(e) => {
+      eprintln!("memory error: {e:#}");
+      1
     }
   }
 }

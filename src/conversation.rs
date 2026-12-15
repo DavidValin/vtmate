@@ -13,7 +13,7 @@ use crossbeam_channel::{Receiver, Sender, select};
 use std::fs;
 use std::path::Path;
 use std::sync::{
-  Arc, Mutex,
+  Arc, Mutex, OnceLock,
   atomic::{AtomicU64, Ordering},
 };
 use std::thread;
@@ -105,6 +105,28 @@ pub fn conversation_thread(
       send_user_message_ui(&tx_ui, &prompt, false);
       push_user_message(&conversation_history, &prompt);
       perform_save(&conversation_history, &settings_clone);
+      // Agents with tools on a provider that can take them: the tool loop
+      // streams, speaks and saves the reply itself.
+      let tools = usable_tools(&settings);
+      if !tools.is_empty() {
+        let state = GLOBAL_STATE.get().expect("AppState not initialized");
+        react_loop(
+          state,
+          &settings,
+          &conversation_history,
+          &tx_ui,
+          &tts_tx,
+          &tts_done_rx,
+          &rt,
+          &interrupt_counter,
+          prompt.clone(),
+          &tools,
+        );
+        crate::html_export::close_turn();
+        crate::log::log("info", "Quiet mode playback finished. Exiting.");
+        terminate(0);
+      }
+
       // already expanded by load_settings (inline escapes) or taken
       // verbatim from a [system_prompt] block
       let system_prompt = settings.system_prompt.clone();
@@ -558,6 +580,18 @@ pub fn conversation_thread(
         let user_text = compose_user_text(user_text, utt.attachment.as_deref());
 
         let system_prompt = state.system_prompt.lock().unwrap().clone();
+        // Conversation mode only: recall stored memories relevant to what the user
+        // just said ([memory] recall_max of them) through the system prompt. A
+        // debate turn never sends this prompt (it `continue`s below), so skip the
+        // lookup for it.
+        let in_debate = GLOBAL_STATE
+          .get()
+          .map_or(false, |s| s.debate_enabled.load(Ordering::SeqCst));
+        let system_prompt = if in_debate {
+          system_prompt
+        } else {
+          crate::memory::augment_system_prompt(system_prompt, &user_text)
+        };
         let hist = conversation_history.lock().unwrap();
         let mut messages = Vec::new();
         messages.push(ChatMessage{role:"system".to_string(), content:system_prompt.clone(), agent_name:None, ..Default::default()});
@@ -599,6 +633,33 @@ pub fn conversation_thread(
           // No reply starts here - the debate loop picks this subject up on
           // its own next turn, via `handle_reply`, which manages the flag itself.
           state.reply_in_flight.store(false, Ordering::Relaxed);
+          continue;
+        }
+
+        // Agents with tools on a provider that can take them: the tool loop
+        // does the whole turn (streaming, phrase-by-phrase TTS, history, save).
+        let live_settings = state.live_agent_settings();
+        let tools = usable_tools(&live_settings);
+        if !tools.is_empty() {
+          react_loop(
+            state,
+            &live_settings,
+            &conversation_history,
+            &tx_ui,
+            &tts_tx,
+            &tts_done_rx,
+            &rt,
+            &interrupt_counter,
+            user_text.clone(),
+            &tools,
+          );
+          crate::memory::extraction::spawn(
+            &live_settings,
+            &conversation_history,
+            &interrupt_counter,
+            my_interrupt,
+          );
+          state.processing_response.store(false, Ordering::Relaxed);
           continue;
         }
 
@@ -706,71 +767,13 @@ pub fn conversation_thread(
         // ignore join result to prevent panic on llm error
         let _join_result = handle.join();
 
-        // In the background, ask the LLM to store any memories worth keeping from this
-        // exchange. Runs silently (no spoken output), only once tool calling is known
-        // to be supported by the connected model/server.
-        if crate::llm::TOOLS_SUPPORTED.get().copied().unwrap_or(false) {
-          let baseurl = settings_clone.baseurl.clone();
-          let model = settings_clone.model.clone();
-          let provider = settings_clone.provider.clone();
-          let interrupt_counter_for_memory = interrupt_counter.clone();
-          let user_text_for_memory = user_text.clone();
-          std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-              .enable_all()
-              .build()
-              .unwrap();
-            rt.block_on(async {
-              let messages = vec![
-                ChatMessage {
-                  role: "system".to_string(),
-                  content: "Extract any useful facts worth remembering from the user's message using the store_memory tool. Only call it when there is something concrete to store.".to_string(),
-                  ..Default::default()
-                },
-                ChatMessage {
-                  role: "user".to_string(),
-                  content: user_text_for_memory,
-                  ..Default::default()
-                },
-              ];
-              let mut on_piece = |_: &str| {};
-              let mut on_tool_call = |tc: &serde_json::Value| {
-                let name = tc
-                  .get("function")
-                  .and_then(|f| f.get("name"))
-                  .and_then(|n| n.as_str())
-                  .unwrap_or("");
-                let args = tc
-                  .get("function")
-                  .and_then(|f| f.get("arguments"))
-                  .and_then(|a| a.as_str())
-                  .unwrap_or("{}");
-                let arguments: serde_json::Value =
-                  serde_json::from_str(args).unwrap_or_else(|_| serde_json::json!({}));
-                let payload = serde_json::json!({ "name": name, "arguments": arguments }).to_string();
-                let _ = crate::tools::handle_tool_call(&payload);
-              };
-              if let Err(e) = crate::llm::llama_server_stream_response_into(
-                &messages,
-                baseurl.as_str(),
-                model.as_str(),
-                provider.as_str(),
-                interrupt_counter_for_memory,
-                my_interrupt,
-                &mut on_piece,
-                true,
-                &["store_memory".to_string()],
-                Some(&mut on_tool_call),
-                None,
-                false,
-              )
-              .await
-              {
-                crate::log::log("error", &format!("memory collection call failed: {e}"));
-              }
-            });
-          });
-        }
+        // Facts from this turn, in the background.
+        crate::memory::extraction::spawn(
+          &settings_clone,
+          &conversation_history,
+          &interrupt_counter,
+          my_interrupt,
+        );
         ui_thinking_cloned_for_closure.store(false, Ordering::Relaxed);
         // Nothing was produced (request failed / interrupted before the first
         // token): no audio will ever clear the flag, so clear it here.
@@ -1146,14 +1149,100 @@ fn remove_empty_placeholder(conversation_history: &ConversationHistory) {
   }
 }
 
-#[allow(dead_code)]
+/// The tools an agent's turn may use: its `tools` setting, when the provider
+/// can carry tool calls (`llm::supports_tool_calling`: local servers, the
+/// OpenAI-protocol hosted providers, every cli provider). An agent with tools
+/// on any other provider (anthropic-api, google-api) is warned about once and
+/// answers without them.
+fn usable_tools(settings: &crate::config::AgentSettings) -> Vec<String> {
+  if settings.tools.is_empty() {
+    return vec![];
+  }
+  if crate::llm::supports_tool_calling(&settings.provider) {
+    return settings.tools.clone();
+  }
+  static WARNED: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+  let mut warned = WARNED
+    .get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+    .lock()
+    .unwrap_or_else(|p| p.into_inner());
+  if warned.insert(settings.name.clone()) {
+    crate::log::log(
+      "warning",
+      &format!(
+        "agent '{}' lists tools ({}) but provider '{}' cannot carry tool calls yet; answering without tools",
+        settings.name,
+        settings.tools.join(", "),
+        settings.provider
+      ),
+    );
+  }
+  vec![]
+}
+
+/// One assistant turn with tool calling: the model may call the agent's tools
+/// any number of times before its final answer; text is displayed, spoken and
+/// persisted phrase by phrase as it streams. Same contract as `handle_reply`:
+/// busy flags, assistant placeholder, html turn, playback drain, save.
 fn react_loop(
   state: &AppState,
   settings: &crate::config::AgentSettings,
   conversation_history: &ConversationHistory,
   tx_ui: &Sender<String>,
   tts_tx: &Sender<(String, u64, String)>,
-  tts_done_rx: &Receiver<()>,
+  tts_done_rx: &Receiver<u64>,
+  rt: &tokio::runtime::Runtime,
+  interrupt_counter: &Arc<AtomicU64>,
+  user_msg: String,
+  available_tools: &[String],
+) -> Option<String> {
+  let my_interrupt = interrupt_counter.load(Ordering::SeqCst);
+  state.ui.thinking.store(true, Ordering::Relaxed);
+  state.reply_in_flight.store(true, Ordering::Relaxed);
+  // Assistant placeholder: the label, and the slot streamed phrases update.
+  let turn_idx = {
+    let mut hist = conversation_history.lock().unwrap();
+    hist.push(ChatMessage {
+      role: "assistant".to_string(),
+      content: "".to_string(),
+      agent_name: Some(settings.name.clone()),
+      ..Default::default()
+    });
+    hist.len() - 1
+  };
+  crate::html_export::open_turn(turn_idx, &settings.name);
+
+  let reply = react_loop_inner(
+    state,
+    settings,
+    conversation_history,
+    tx_ui,
+    tts_tx,
+    tts_done_rx,
+    rt,
+    interrupt_counter,
+    user_msg,
+    available_tools,
+  );
+
+  state.ui.thinking.store(false, Ordering::Relaxed);
+  if interrupt_counter.load(Ordering::SeqCst) == my_interrupt {
+    // Let the reply's audio drain before the next turn can start (the html
+    // turn stays open until then, like `handle_reply` does).
+    wait_for_playback(state, interrupt_counter, my_interrupt);
+    perform_save(conversation_history, settings);
+  }
+  state.reply_in_flight.store(false, Ordering::Relaxed);
+  reply
+}
+
+fn react_loop_inner(
+  state: &AppState,
+  settings: &crate::config::AgentSettings,
+  conversation_history: &ConversationHistory,
+  tx_ui: &Sender<String>,
+  tts_tx: &Sender<(String, u64, String)>,
+  tts_done_rx: &Receiver<u64>,
   rt: &tokio::runtime::Runtime,
   interrupt_counter: &Arc<AtomicU64>,
   user_msg: String,
@@ -1161,6 +1250,12 @@ fn react_loop(
 ) -> Option<String> {
   let system_prompt = settings.system_prompt.replace("\\n", "\n");
   let system_prompt = augment_system_prompt(system_prompt, available_tools);
+  // Long-term memory recall: conversation mode only, never inside a debate.
+  let system_prompt = if state.debate_enabled.load(Ordering::SeqCst) {
+    system_prompt
+  } else {
+    crate::memory::augment_system_prompt(system_prompt, &user_msg)
+  };
 
   let assistant_name = settings.name.clone();
   let assistant_name_for_closure = assistant_name.clone();
@@ -1168,19 +1263,36 @@ fn react_loop(
   let has_tools = !available_tools.is_empty();
 
   // react_messages carries full reAct context (tool calls + outputs) across iterations.
-  // Only the final reply is pushed to conversation_history.
-  // Snapshot the history BEFORE adding the assistant placeholder so the request
-  // does not carry an empty assistant turn.
-  let mut react_messages =
-    create_full_context_messages(system_prompt, user_msg, conversation_history);
-
-  // Pre-add assistant placeholder for label
-  conversation_history.lock().unwrap().push(ChatMessage {
-    role: "assistant".to_string(),
-    content: "".to_string(),
-    agent_name: Some(assistant_name.clone()),
+  // Only the final reply is pushed to conversation_history. The caller already
+  // pushed the empty assistant placeholder (and usually the user message) to
+  // the history: the placeholder is left out of the request, the user message
+  // is appended only when the history does not end with it.
+  let mut react_messages = vec![ChatMessage {
+    role: "system".to_string(),
+    content: system_prompt,
+    agent_name: None,
     ..Default::default()
-  });
+  }];
+  {
+    let hist = conversation_history.lock().unwrap();
+    react_messages.extend(
+      hist
+        .iter()
+        .filter(|m| !(m.role == "assistant" && m.content.is_empty() && m.tool_calls.is_none()))
+        .cloned(),
+    );
+  }
+  let already_last = react_messages
+    .last()
+    .map_or(false, |m| m.role == "user" && m.content == user_msg);
+  if !already_last {
+    react_messages.push(ChatMessage {
+      role: "user".to_string(),
+      content: user_msg,
+      agent_name: None,
+      ..Default::default()
+    });
+  }
 
   // Render assistant label once
   let label = format!("\x1b[48;5;22;37m{}:\x1b[0m", assistant_name);
@@ -1198,7 +1310,7 @@ fn react_loop(
     react_loop_count += 1;
     if react_loop_count > max_react_loop_iters {
       crate::log::log(
-        "warn",
+        "warning",
         "react loop exceeded max iterations, using last text as final response",
       );
       // Prefer the last thing actually said; fall back to scanning react_messages.
@@ -1325,9 +1437,7 @@ fn react_loop(
     );
     let stream_result = rt.block_on(crate::llm::llama_server_stream_response_into(
       &react_messages,
-      &settings.baseurl,
-      &settings.model,
-      &settings.provider,
+      &crate::llm::LlmTarget::from_settings(settings),
       interrupt_counter.clone(),
       my_interrupt,
       &mut on_piece,
@@ -1562,6 +1672,11 @@ fn augment_system_prompt(mut system_prompt: String, available_tools: &[String]) 
             "        - store_memory: store a useful fact from the conversation for later recall\n",
           );
         }
+        "forget_memory" => {
+          system_prompt.push_str(
+            "        - forget_memory: delete stored memories the user says are wrong or outdated\n",
+          );
+        }
         "remember" => {
           system_prompt
             .push_str("        - remember: retrieve relevant memories based on a query\n");
@@ -1613,12 +1728,39 @@ fn handle_reply(
   interrupt_counter: &Arc<AtomicU64>,
   user_msg: String,
 ) -> Option<String> {
-  // Build messages for LLM
+  let my_interrupt = interrupt_counter.load(Ordering::SeqCst);
+
+  // Agents with tools on a provider that can take them: the tool loop does
+  // the whole turn, with the same flags, playback drain and save as below.
+  let tools = usable_tools(settings);
+  if !tools.is_empty() {
+    let reply = react_loop(
+      state,
+      settings,
+      conversation_history,
+      tx_ui,
+      tts_tx,
+      tts_done_rx,
+      rt,
+      interrupt_counter,
+      user_msg,
+      &tools,
+    );
+    crate::memory::extraction::spawn(settings, conversation_history, interrupt_counter, my_interrupt);
+    return reply;
+  }
+
+  // Build messages for LLM. Long-term memory recall goes into the system
+  // prompt in conversation mode only, never inside a debate.
   let system_prompt = settings.system_prompt.clone();
+  let system_prompt = if state.debate_enabled.load(Ordering::SeqCst) {
+    system_prompt
+  } else {
+    crate::memory::augment_system_prompt(system_prompt, &user_msg)
+  };
   let messages =
     create_full_context_messages(system_prompt, user_msg.clone(), conversation_history);
 
-  let my_interrupt = interrupt_counter.load(Ordering::SeqCst);
   // Spinner for the request + streaming window - debate mode otherwise shows
   // no "busy" indicator at all here. Cleared once streaming ends (below),
   // not held through playback: the bottom bar already shows the play icon
@@ -1788,6 +1930,8 @@ fn handle_reply(
   // audio that arrives late still lands in the turn it belongs to.
   perform_save(&conversation_history, settings);
   state.reply_in_flight.store(false, Ordering::Relaxed);
+  // Facts from this turn, in the background (conversation and debate turns alike).
+  crate::memory::extraction::spawn(settings, conversation_history, interrupt_counter, my_interrupt);
   Some(reply)
 }
 
@@ -1817,7 +1961,7 @@ impl ToolCallSpec {
 /// Normalize a raw tool call. OpenAI-style servers send `arguments` as a JSON string and
 /// always provide an `id`; Ollama's native API sends an object and no id, so a stable id
 /// is synthesized to pair the result message with the call.
-fn normalize_tool_call(tc: &serde_json::Value, iteration: i32, index: usize) -> ToolCallSpec {
+pub(crate) fn normalize_tool_call(tc: &serde_json::Value, iteration: i32, index: usize) -> ToolCallSpec {
   let func = tc
     .get("function")
     .cloned()
@@ -1856,7 +2000,7 @@ fn normalize_tool_call(tc: &serde_json::Value, iteration: i32, index: usize) -> 
 fn speak_phrase(
   tx_ui: &Sender<String>,
   tts_tx: &Sender<(String, u64, String)>,
-  tts_done_rx: &Receiver<()>,
+  tts_done_rx: &Receiver<u64>,
   conversation_history: &ConversationHistory,
   phrase: &SpokenPhrase,
   assistant_name: &str,
@@ -2244,4 +2388,30 @@ mod phrase_speaker_tests {
     let phrase = speaker.push_text(".").expect("sentence period flushes");
     assert_eq!(phrase.text, "1. first line here.");
   }
+}
+
+#[cfg(test)]
+mod tool_gate_tests {
+  use super::*;
+
+  #[test]
+  fn tools_follow_provider_support() {
+    let mut agent = crate::config::AgentSettings::default();
+    agent.name = "t".into();
+    agent.tools = vec!["bash_command".into(), "remember".into()];
+    agent.provider = "ollama".into();
+    assert_eq!(usable_tools(&agent), agent.tools);
+    agent.provider = "openai-compatible-api".into();
+    assert_eq!(usable_tools(&agent), agent.tools);
+    agent.provider = "openai-api".into();
+    assert_eq!(usable_tools(&agent), agent.tools);
+    agent.provider = "claude-cli".into();
+    assert_eq!(usable_tools(&agent), agent.tools);
+    agent.provider = "anthropic".into();
+    assert!(usable_tools(&agent).is_empty());
+    agent.provider = "ollama".into();
+    agent.tools.clear();
+    assert!(usable_tools(&agent).is_empty());
+  }
+
 }
