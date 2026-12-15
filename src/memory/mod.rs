@@ -799,6 +799,185 @@ pub fn settings() -> &'static crate::config::MemorySettings {
   SETTINGS.get_or_init(crate::config::MemorySettings::default)
 }
 
+/// Canonical predicate names (the `[predicates]` table, English), in settings order.
+pub fn predicate_names() -> Vec<String> {
+  settings().predicates.iter().map(|(p, _)| p.clone()).collect()
+}
+
+/// The configured predicate with this canonical `name` (case-insensitive).
+pub fn predicate(name: &str) -> Option<Predicate> {
+  let wanted = normalize_predicate_name(name);
+  settings()
+    .predicates
+    .iter()
+    .find(|(p, _)| *p == wanted)
+    .map(|(p, i)| Predicate {
+      name: p.clone(),
+      inverse: i.clone(),
+    })
+}
+
+/// The key a `[predicates-<lang>]` table is stored under for an agent
+/// `language`: lower-case base code ("es-ES" → "es").
+pub fn lang_key(language: &str) -> String {
+  language
+    .trim()
+    .to_lowercase()
+    .split(['-', '_'])
+    .next()
+    .unwrap_or("")
+    .to_string()
+}
+
+/// Every configured predicate as `(canonical, name, inverse)` in `language`:
+/// the translation table's wording where it has an entry, the canonical
+/// (English) wording otherwise. A language without a table is reported once.
+pub fn localized_predicates(language: &str) -> Vec<(String, String, String)> {
+  let cfg = settings();
+  let key = lang_key(language);
+  let table = cfg.translations.get(&key);
+  if table.is_none() && !key.is_empty() && key != "en" {
+    static WARNED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let mut warned = WARNED
+      .get_or_init(|| Mutex::new(HashSet::new()))
+      .lock()
+      .unwrap_or_else(|p| p.into_inner());
+    if warned.insert(key.clone()) {
+      crate::log::log(
+        "warning",
+        &format!(
+          "memory: no [predicates-{key}] table in the settings file; using the English predicate names for language '{language}'"
+        ),
+      );
+    }
+  }
+  cfg
+    .predicates
+    .iter()
+    .map(|(canonical, inverse)| {
+      match table.and_then(|t| t.iter().find(|(c, _, _)| c == canonical)) {
+        Some((_, name, inv)) => (
+          canonical.clone(),
+          name.clone(),
+          if inv.is_empty() { inverse.clone() } else { inv.clone() },
+        ),
+        None => (canonical.clone(), canonical.clone(), inverse.clone()),
+      }
+    })
+    .collect()
+}
+
+/// The predicate names the LLM may pick from for an agent in `language`.
+pub fn predicate_names_for(language: &str) -> Vec<String> {
+  localized_predicates(language)
+    .into_iter()
+    .map(|(_, name, _)| name)
+    .collect()
+}
+
+/// How a stored (canonical) predicate reads in `language`.
+pub fn display_predicate(canonical: &str, language: &str) -> String {
+  let wanted = normalize(canonical);
+  localized_predicates(language)
+    .into_iter()
+    .find(|(c, _, _)| *c == wanted)
+    .map(|(_, name, _)| name)
+    .unwrap_or_else(|| canonical.to_string())
+}
+
+/// The configured predicate written as `name` in any language: a canonical
+/// name, or a translated name or inverse from any `[predicates-<lang>]` table.
+pub fn canonical_from_any(name: &str) -> Option<Predicate> {
+  if let Some(p) = predicate(name) {
+    return Some(p);
+  }
+  let wanted = normalize_predicate_name(name);
+  let cfg = settings();
+  for table in cfg.translations.values() {
+    if let Some((canonical, _, _)) = table
+      .iter()
+      .find(|(_, n, inv)| normalize(n) == wanted || (!inv.is_empty() && normalize(inv) == wanted))
+    {
+      return predicate(canonical);
+    }
+  }
+  None
+}
+
+/// A configured predicate for whatever the model wrote in `language`: the
+/// exact one when it exists in any language, else the configured predicate
+/// whose `language` wording is closest in meaning (by the same sentence
+/// embeddings recall uses). A memory is never refused for its predicate; the
+/// mapping is logged and returned (as the original wording) so the caller can
+/// report it. Errors only when the embedding model is unavailable.
+pub fn resolve_predicate(
+  name: &str,
+  language: &str,
+) -> anyhow::Result<(Predicate, Option<String>)> {
+  if let Some(p) = canonical_from_any(name) {
+    return Ok((p, None));
+  }
+  let wanted = normalize_predicate_name(name);
+  anyhow::ensure!(!wanted.is_empty(), "empty predicate");
+  let query = crate::embedding::embed_query(&wanted)?;
+  let localized = localized_predicates(language);
+  let table = predicate_embeddings(language, &localized)?;
+  let (best_idx, best_dist) = table
+    .iter()
+    .enumerate()
+    .map(|(i, e)| (i, cosine_distance(&query, e)))
+    .min_by(|a, b| a.1.total_cmp(&b.1))
+    .ok_or_else(|| anyhow::anyhow!("no predicates configured"))?;
+  let (canonical, name, _) = &localized[best_idx];
+  crate::log::log(
+    "info",
+    &format!(
+      "memory: predicate '{wanted}' is not configured, using the closest one '{name}' ({canonical}, distance {best_dist:.3})"
+    ),
+  );
+  let p = predicate(canonical).ok_or_else(|| anyhow::anyhow!("predicate table changed"))?;
+  Ok((p, Some(wanted)))
+}
+
+/// Lower-case, single-spaced, without the punctuation and leading "to" models
+/// sometimes add ("Lives_In", "lives in:", "to live in").
+fn normalize_predicate_name(name: &str) -> String {
+  let cleaned: String = name
+    .trim()
+    .to_lowercase()
+    .chars()
+    .map(|c| if c == '_' || c == '-' { ' ' } else { c })
+    .filter(|c| c.is_alphanumeric() || c.is_whitespace() || *c == '\'')
+    .collect();
+  cleaned
+    .split_whitespace()
+    .collect::<Vec<_>>()
+    .join(" ")
+}
+
+/// Embeddings of the predicate names in one language, computed once per
+/// language per process.
+fn predicate_embeddings(
+  language: &str,
+  localized: &[(String, String, String)],
+) -> anyhow::Result<Vec<Vec<f32>>> {
+  static TABLES: OnceLock<Mutex<std::collections::HashMap<String, Vec<Vec<f32>>>>> = OnceLock::new();
+  let key = lang_key(language);
+  let tables = TABLES.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+  if let Some(t) = tables.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
+    return Ok(t.clone());
+  }
+  let mut table = Vec::with_capacity(localized.len());
+  for (_, name, _) in localized {
+    table.push(crate::embedding::embed_query(name)?);
+  }
+  tables
+    .lock()
+    .unwrap_or_else(|p| p.into_inner())
+    .insert(key, table.clone());
+  Ok(table)
+}
+
 fn cosine_distance(a: &[f32], b: &[f32]) -> f32 {
   let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
   let na = a.iter().map(|x| x * x).sum::<f32>().sqrt();
