@@ -1937,11 +1937,11 @@ fn handle_reply(
 
 /// A tool call requested by the model, normalized to a single shape regardless of how
 /// the provider reported it.
-struct ToolCallSpec {
-  id: String,
-  name: String,
+pub(crate) struct ToolCallSpec {
+  pub(crate) id: String,
+  pub(crate) name: String,
   /// Parsed argument object (never a JSON string).
-  arguments: serde_json::Value,
+  pub(crate) arguments: serde_json::Value,
 }
 
 impl ToolCallSpec {

@@ -86,10 +86,15 @@ impl Embedder {
         ..Default::default()
       }))
       .map_err(|e| anyhow!("{e}"))?;
+    // The builder's own errors carry the builder back and are not Send + Sync,
+    // so they cannot go through `?` into anyhow directly.
     let session = Session::builder()?
-      .with_optimization_level(GraphOptimizationLevel::Level3)?
-      .with_intra_threads(2)?
+      .with_optimization_level(GraphOptimizationLevel::Level3)
+      .map_err(|e| anyhow!("session options: {e}"))?
+      .with_intra_threads(2)
+      .map_err(|e| anyhow!("session options: {e}"))?
       .commit_from_file(&model_path)
+      .map_err(|e| anyhow!("{e}"))
       .with_context(|| format!("loading {}", model_path.display()))?;
     let wants_token_type_ids = session
       .inputs()
