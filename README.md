@@ -564,7 +564,7 @@ tools = web_fetch, bash_command, search, get_weather
 
 ###  Memory
 
-vtmate keeps a long-term memory across conversations. After each reply (conversation and debate turns), a silent background call asks the model to extract the facts worth keeping from what you just said, as `subject / predicate / object` units with an optional location and time, for example `David / lives in / Madrid`. Before each reply in conversation mode, the memories relevant to what you said are added to the system prompt, so the assistant can use them. Memory extraction needs a provider that can carry tool calls (see [Tools](#tools)).
+vtmate keeps a long-term memory across conversations. As soon as what you said is transcribed (conversation and debate turns alike), a silent background call asks the model to extract the facts worth keeping from your words alone, as `subject / predicate / object` units with an optional location and time, for example `David / lives in / Madrid`. Before each reply in conversation mode, the memories relevant to what you said are added to the system prompt, so the assistant can use them. Memory extraction needs a provider that can carry tool calls (see [Tools](#tools)).
 
 Memories are stored under `~/.vtmate/memory/` as binary data (a sled database with exact indexes on subject, predicate, object and location) plus a vector index for recall by meaning. Recall uses the multilingual `intfloat/multilingual-e5-small` sentence-embedding model (bundled with vtmate, ~100 languages), so a fact stored in one wording is found from another. The same fact is never stored twice: a repeat refreshes its timestamp instead. The model can also delete memories you say are wrong or outdated (`forget_memory`).
 

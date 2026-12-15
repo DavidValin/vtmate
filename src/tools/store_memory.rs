@@ -27,6 +27,24 @@ impl StoreMemoryTool {
   }
 }
 
+/// A tool argument as trimmed text: strings as they are, numbers and booleans
+/// printed, arrays joined with ", ". `None` for missing, null, empty or
+/// anything else.
+fn arg_text(value: Option<&Value>) -> Option<String> {
+  let text = match value? {
+    Value::String(s) => s.trim().to_string(),
+    Value::Number(n) => n.to_string(),
+    Value::Bool(b) => b.to_string(),
+    Value::Array(items) => items
+      .iter()
+      .filter_map(|v| arg_text(Some(v)))
+      .collect::<Vec<_>>()
+      .join(", "),
+    _ => return None,
+  };
+  (!text.is_empty()).then_some(text)
+}
+
 impl Tool for StoreMemoryTool {
   fn name(&self) -> &str {
     "store_memory"
@@ -36,22 +54,19 @@ impl Tool for StoreMemoryTool {
     &self,
     tool_call_args: &Value,
   ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    let subject = tool_call_args
-      .get("subject")
-      .and_then(|v| v.as_str())
-      .map(str::trim)
-      .filter(|s| !s.is_empty())
-      .ok_or("Missing or invalid 'subject'")?;
-    let predicate_name = tool_call_args
-      .get("predicate")
-      .and_then(|v| v.as_str())
-      .ok_or("Missing or invalid 'predicate'")?;
-    let object = tool_call_args
-      .get("object")
-      .and_then(|v| v.as_str())
-      .map(str::trim)
-      .filter(|s| !s.is_empty())
-      .ok_or("Missing or invalid 'object'")?;
+    // Models hand back numbers, booleans or short lists where a string was
+    // asked for ("object": 30, "object": ["tea", "coffee"]): all of those are
+    // text to us. Only a missing, null or empty value is an error.
+    let subject = arg_text(tool_call_args.get("subject"))
+      .ok_or("Missing or empty 'subject': the person or thing the fact is about")?;
+    let subject = subject.as_str();
+    let predicate_name = arg_text(tool_call_args.get("predicate"))
+      .ok_or("Missing or empty 'predicate': pick one of the allowed values")?;
+    let predicate_name = predicate_name.as_str();
+    let object = arg_text(tool_call_args.get("object")).ok_or(
+      "Missing or empty 'object': the value of the fact (what is liked, where, who...), never leave it out",
+    )?;
+    let object = object.as_str();
 
     // Never refuse a fact for its predicate: an unknown one is mapped to the
     // closest configured predicate (in the turn's language), and the reply says so.
@@ -59,12 +74,7 @@ impl Tool for StoreMemoryTool {
     let (predicate, mapped_from) = crate::memory::resolve_predicate(predicate_name, &language)?;
 
     // Optional fields
-    let location = tool_call_args
-      .get("location")
-      .and_then(|v| v.as_str())
-      .map(str::trim)
-      .filter(|s| !s.is_empty())
-      .map(str::to_string);
+    let location = arg_text(tool_call_args.get("location"));
     let timestamp = match tool_call_args.get("timestamp") {
       Some(v) => {
         let secs = v.as_i64().ok_or("Invalid 'timestamp'")?;
@@ -108,12 +118,12 @@ impl Tool for StoreMemoryTool {
       "type": "function",
       "function": {
         "name": "store_memory",
-        "description": "Use this tool to store relevant memories from the latest user message that can be useful in the future. Use accurate Subject and Object. The Predicate MUST be one of the allowed values listed in its enum, written exactly as listed; never invent a predicate.",
+        "description": "Use this tool to store relevant memories from the latest user message that can be useful in the future. Every call needs all three of subject, predicate and object: subject is who or what the fact is about, object is the value of the fact (what is liked, where, who, how much) and must never be empty. The Predicate MUST be one of the allowed values listed in its enum, written exactly as listed; never invent a predicate.",
         "parameters": {
           "type": "object",
           "properties": {
             "subject": {
-              "type": "string",
+              "type": ["string", "number"],
               "description": "the person or thing performing the action, or that the fact is about."
             },
             "predicate": {
@@ -124,11 +134,11 @@ impl Tool for StoreMemoryTool {
               )
             },
             "object": {
-              "type": "string",
-              "description": "the person or thing that receives the action of the verb, or the value of the fact"
+              "type": ["string", "number", "boolean", "array"],
+              "description": "the person or thing that receives the action of the verb, or the value of the fact (a place, a name, a thing, an amount). Required, never empty."
             },
             "location": {
-              "type": "string",
+              "type": ["string", "number"],
               "description": "optional location if its specified or inferred from the message"
             },
             "timestamp": {

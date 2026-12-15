@@ -51,7 +51,7 @@ rewritten after each store.
 
 ## 5. LLM integration
 
-Store (`src/memory/extraction.rs`): after each spoken reply in conversation mode a background LLM call gets
+Store (`src/memory/extraction.rs`): as soon as a user message is added to the history (spoken, typed, or a debate subject) a background LLM call gets
 a transcript of the user's messages among the last 6 history entries (the
 assistant's replies are left out, so nothing the assistant said can become a
 fact; each message cut at 1500 characters) with the `store_memory` and
@@ -70,9 +70,11 @@ conversations" list, one plain-text line per unit
 (`David said hello (in Madrid, 2026-09-17 11:50)`). The `remember` tool gives
 the model the same recall on demand (up to 5).
 
-Modes: extraction runs after conversation turns and after each debate turn
-(`handle_reply`), not in quiet mode, whose process exits right after the reply.
-Recall is conversation-only.
+Modes: extraction starts when the user message is recorded, in conversation
+and debate mode alike, and runs alongside the reply; its "Memory saved" notice
+is held back while a reply is in flight and shown when the turn ends. Quiet
+mode does not extract (the process exits right after the reply). Recall is
+conversation-only.
 
 Tool calling for replies (`react_loop`) runs whenever the agent lists `tools`
 and `llm::supports_tool_calling(provider)` holds, in every mode:

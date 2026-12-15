@@ -288,14 +288,10 @@ impl Memory {
       self.dump_hnsw();
     }
 
-    if let Some(sender) = TX_UI.get() {
-      // Leading newline: a `line|` message continues the current UI line
-      // (the end of the reply) unless it ends that line first.
-      let _ = sender.send(format!(
-        "line|\n\x1b[90m🧠 Memory saved: {} {} {}\x1b[0m",
-        unit.subject, unit.predicate.name, unit.object
-      ));
-    }
+    notify_ui(format!(
+      "🧠 Memory saved: {} {} {}",
+      unit.subject, unit.predicate.name, unit.object
+    ));
     Ok(Stored::New(id))
   }
 
@@ -615,6 +611,43 @@ impl Memory {
       .filter_map(|item| item.ok())
       .filter_map(|(k, _)| id_from_index_key(&k))
       .collect()
+  }
+}
+
+/// Show a memory notice in the UI on its own dimmed line. While a reply is
+/// streaming or speaking it is held back, so it cannot cut the reply's text,
+/// and `flush_ui_notices` shows it once the turn is over.
+fn notify_ui(text: String) {
+  let in_flight = crate::state::GLOBAL_STATE
+    .get()
+    .map_or(false, |s| s.reply_in_flight.load(std::sync::atomic::Ordering::Relaxed));
+  if in_flight {
+    PENDING_NOTICES
+      .get_or_init(|| Mutex::new(Vec::new()))
+      .lock()
+      .unwrap_or_else(|p| p.into_inner())
+      .push(text);
+    return;
+  }
+  send_notice(&text);
+}
+
+/// Show the notices held back during the reply that just finished.
+pub fn flush_ui_notices() {
+  let pending: Vec<String> = match PENDING_NOTICES.get() {
+    Some(p) => std::mem::take(&mut *p.lock().unwrap_or_else(|p| p.into_inner())),
+    None => return,
+  };
+  for text in pending {
+    send_notice(&text);
+  }
+}
+
+fn send_notice(text: &str) {
+  if let Some(sender) = TX_UI.get() {
+    // Leading newline: a `line|` message continues the current UI line
+    // unless it ends that line first.
+    let _ = sender.send(format!("line|\n\x1b[90m{text}\x1b[0m"));
   }
 }
 
@@ -1102,6 +1135,7 @@ pub fn augment_system_prompt(
 
 static MEMORY: OnceLock<Mutex<Option<Memory>>> = OnceLock::new();
 static SETTINGS: OnceLock<crate::config::MemorySettings> = OnceLock::new();
+static PENDING_NOTICES: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 
 const META_NEXT_ID: &[u8] = b"next_id";
 const META_DIM: &[u8] = b"dim";

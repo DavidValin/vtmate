@@ -231,6 +231,7 @@ pub fn conversation_thread(
         send_user_message_ui(&tx_ui, &subject, false);
         push_user_message(&conversation_history, &subject);
         perform_save(&conversation_history, &settings_clone);
+        remember_user_turn(&settings_clone, &conversation_history, &interrupt_counter);
         pending_user_msg = Some(subject);
       }
     }
@@ -242,6 +243,7 @@ pub fn conversation_thread(
         send_user_message_ui(&tx_ui, prompt, false);
         push_user_message(&conversation_history, prompt);
         perform_save(&conversation_history, &settings_clone);
+        remember_user_turn(&settings_clone, &conversation_history, &interrupt_counter);
         pending_user_msg = Some(prompt.clone());
       }
     }
@@ -324,6 +326,7 @@ pub fn conversation_thread(
                 push_user_message(&conversation_history, &user_text);
                 record_user_audio(&conversation_history, &utt.audio);
                 perform_save(&conversation_history, &settings_clone);
+                remember_user_turn(&settings_clone, &conversation_history, &interrupt_counter);
 
                 // Store user message for next agent to respond to
                 pending_user_msg = Some(user_text.clone());
@@ -617,6 +620,9 @@ pub fn conversation_thread(
         push_user_message(&conversation_history, &user_text);
         record_user_audio(&conversation_history, &utt.audio);
         perform_save(&conversation_history, &settings_clone);
+        // Memory extraction starts now, from the user's words alone, and runs
+        // alongside the reply rather than after it.
+        remember_user_turn(&settings_clone, &conversation_history, &interrupt_counter);
 
         // Check if debate mode is enabled
         let state = GLOBAL_STATE.get().expect("AppState not initialized");
@@ -655,12 +661,7 @@ pub fn conversation_thread(
             user_text.clone(),
             &tools,
           );
-          crate::memory::extraction::spawn(
-            &live_settings,
-            &conversation_history,
-            &interrupt_counter,
-            my_interrupt,
-          );
+          crate::memory::flush_ui_notices();
           state.processing_response.store(false, Ordering::Relaxed);
           continue;
         }
@@ -769,13 +770,8 @@ pub fn conversation_thread(
         // ignore join result to prevent panic on llm error
         let _join_result = handle.join();
 
-        // Facts from this turn, in the background.
-        crate::memory::extraction::spawn(
-          &settings_clone,
-          &conversation_history,
-          &interrupt_counter,
-          my_interrupt,
-        );
+        // Memory notices held back while the reply streamed can show now.
+        crate::memory::flush_ui_notices();
         ui_thinking_cloned_for_closure.store(false, Ordering::Relaxed);
         // Nothing was produced (request failed / interrupted before the first
         // token): no audio will ever clear the flag, so clear it here.
@@ -1767,7 +1763,7 @@ fn handle_reply(
       user_msg,
       &tools,
     );
-    crate::memory::extraction::spawn(settings, conversation_history, interrupt_counter, my_interrupt);
+    crate::memory::flush_ui_notices();
     return reply;
   }
 
@@ -1897,6 +1893,7 @@ fn handle_reply(
     // Persist conversation on interruption
     perform_save(&conversation_history, settings);
     state.reply_in_flight.store(false, Ordering::Relaxed);
+    crate::memory::flush_ui_notices();
     return None;
   }
 
@@ -1951,9 +1948,21 @@ fn handle_reply(
   // audio that arrives late still lands in the turn it belongs to.
   perform_save(&conversation_history, settings);
   state.reply_in_flight.store(false, Ordering::Relaxed);
-  // Facts from this turn, in the background (conversation and debate turns alike).
-  crate::memory::extraction::spawn(settings, conversation_history, interrupt_counter, my_interrupt);
+  // Memory notices held back while the reply was in flight can show now.
+  crate::memory::flush_ui_notices();
   Some(reply)
+}
+
+/// A user message was just added to the history: extract its facts in the
+/// background, alongside the reply (the extractor only reads the user's
+/// words, so nothing from the reply is needed).
+fn remember_user_turn(
+  settings: &crate::config::AgentSettings,
+  conversation_history: &ConversationHistory,
+  interrupt_counter: &Arc<AtomicU64>,
+) {
+  let my_interrupt = interrupt_counter.load(Ordering::SeqCst);
+  crate::memory::extraction::spawn(settings, conversation_history, interrupt_counter, my_interrupt);
 }
 
 /// A tool call requested by the model, normalized to a single shape regardless of how
