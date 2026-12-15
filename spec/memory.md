@@ -160,7 +160,12 @@ a settings error at startup.
 object (exact, case-insensitive, through the indexes). When one exists it is
 refreshed, not duplicated: its timestamp becomes the new one and its location
 is replaced when the new unit brings one (`Stored::Refreshed`); the original
-spelling and embedding stay. Otherwise a new unit is written (`Stored::New`).
+spelling and embedding stay. A unit with the same subject and predicate whose
+embedding is within `NEAR_DUPLICATE_DISTANCE` (0.1) of the new one is treated
+the same way: the same fact in other words ("a trip to the Canary Islands" /
+"plan a trip to the Canary Islands"), the first wording kept. Otherwise a new
+unit is written (`Stored::New`). Placeholder values a model writes instead of
+leaving a field out ("none", "unknown", "n/a") count as missing in the tool.
 
 `forget_memory` is a tool the LLM gets alongside `store_memory` in the
 extraction call, and that users can list in `tools`. It deletes the units about

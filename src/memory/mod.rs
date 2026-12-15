@@ -45,6 +45,9 @@ pub static TX_UI: OnceLock<Sender<String>> = OnceLock::new();
 pub const RECALL_MAX_DISTANCE: f32 = 0.25;
 /// Neighbours farther than this from the best hit are dropped even under the cap.
 pub const RECALL_RELATIVE_MARGIN: f32 = 0.08;
+/// Two units with the same subject and predicate whose embeddings are this
+/// close (cosine distance) state the same fact in different words.
+pub const NEAR_DUPLICATE_DISTANCE: f32 = 0.1;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Predicate {
@@ -216,21 +219,8 @@ impl Memory {
         normalize(&u.predicate.name) == normalize(&unit.predicate.name)
           && (!per_agent || normalize(&u.agent) == normalize(&unit.agent))
       });
-    if let Some((id, mut existing)) = same_fact {
-      let before = existing.clone();
-      existing.timestamp = unit.timestamp;
-      if let Some(loc) = unit.location.as_deref().filter(|l| !l.trim().is_empty()) {
-        if existing.location.as_deref() != Some(loc) {
-          if let Some(old) = existing.location.as_deref().filter(|l| !l.trim().is_empty()) {
-            self.idx_location.remove(index_key(old, id))?;
-          }
-          self.idx_location.insert(index_key(loc, id), Vec::new())?;
-          existing.location = Some(loc.to_string());
-        }
-      }
-      self.units.insert(id_key(id), bincode::serialize(&existing)?)?;
-      self.db.flush()?;
-      return Ok(Stored::Refreshed { id, before });
+    if let Some((id, existing)) = same_fact {
+      return self.refresh(id, existing, &unit);
     }
 
     match self.dim {
@@ -245,6 +235,35 @@ impl Memory {
           .meta
           .insert(META_DIM, (embedding.len() as u64).to_be_bytes().to_vec())?;
         self.dim = Some(embedding.len());
+      }
+    }
+
+    // Same fact in other words ("plan a trip to the Canary Islands" after
+    // "a trip to the Canary Islands", both `user wanted`): a model often
+    // stores one piece of information twice in one message. A unit with the
+    // same subject and predicate whose embedding is almost identical is the
+    // same fact; it is refreshed, and the first wording is kept.
+    if !self.is_empty() {
+      let near = self
+        .hnsw
+        .search(&embedding, 5, 64)
+        .into_iter()
+        .filter(|n| n.distance <= NEAR_DUPLICATE_DISTANCE)
+        .filter_map(|n| self.unit(n.d_id as u64).map(|u| (n.d_id as u64, u, n.distance)))
+        .find(|(_, u, _)| {
+          normalize(&u.subject) == normalize(&unit.subject)
+            && normalize(&u.predicate.name) == normalize(&unit.predicate.name)
+            && (!per_agent || normalize(&u.agent) == normalize(&unit.agent))
+        });
+      if let Some((id, existing, distance)) = near {
+        crate::log::log(
+          "debug",
+          &format!(
+            "memory: '{}' is the same fact as '{}' (distance {distance:.3}); refreshing",
+            unit.object, existing.object
+          ),
+        );
+        return self.refresh(id, existing, &unit);
       }
     }
 
@@ -293,6 +312,30 @@ impl Memory {
       unit.subject, unit.predicate.name, unit.object
     ));
     Ok(Stored::New(id))
+  }
+
+  /// The stored `existing` unit states the same fact as `unit`: bump its
+  /// timestamp, take the new location when one was given, keep its wording.
+  fn refresh(
+    &mut self,
+    id: u64,
+    mut existing: KnowledgeUnit,
+    unit: &KnowledgeUnit,
+  ) -> anyhow::Result<Stored> {
+    let before = existing.clone();
+    existing.timestamp = unit.timestamp;
+    if let Some(loc) = unit.location.as_deref().filter(|l| !l.trim().is_empty()) {
+      if existing.location.as_deref() != Some(loc) {
+        if let Some(old) = existing.location.as_deref().filter(|l| !l.trim().is_empty()) {
+          self.idx_location.remove(index_key(old, id))?;
+        }
+        self.idx_location.insert(index_key(loc, id), Vec::new())?;
+        existing.location = Some(loc.to_string());
+      }
+    }
+    self.units.insert(id_key(id), bincode::serialize(&existing)?)?;
+    self.db.flush()?;
+    Ok(Stored::Refreshed { id, before })
   }
 
   /// Put a unit back as it was (undo of a refresh): same id and embedding,
@@ -1328,6 +1371,23 @@ mod tests {
       assert_eq!(m.recall(&normalized([1.0, 0.0, 0.0]), 5, Some("other")).len(), 1);
       assert_eq!(m.recall(&normalized([1.0, 0.0, 0.0]), 5, Some("tester")).len(), 2);
       assert_eq!(m.recall(&normalized([1.0, 0.0, 0.0]), 5, None).len(), 3);
+      // Near-duplicate: same subject and predicate, almost the same embedding,
+      // other wording -> refresh, first wording kept. A different predicate or
+      // subject with the same embedding is still a new unit.
+      m.store(unit("Ana", "wanted", "coffee", None), normalized([0.0, 1.0, 0.0])).unwrap();
+      let reworded = m
+        .store(unit("ana", "wanted", "a cup of coffee", None), normalized([0.02, 0.999, 0.0]))
+        .unwrap();
+      assert!(matches!(reworded, Stored::Refreshed { .. }), "{reworded:?}");
+      assert_eq!(m.get_by_object("coffee").len(), 1);
+      assert!(m.get_by_object("a cup of coffee").is_empty());
+      let other_predicate = m
+        .store(unit("Ana", "likes", "coffee", None), normalized([0.02, 0.999, 0.0]))
+        .unwrap();
+      assert!(matches!(other_predicate, Stored::New(_)));
+      let ids: Vec<u64> = m.find("ana", Some("likes"), None).into_iter().map(|(id, _)| id).collect();
+      m.remove_many(&ids).unwrap();
+
       // Per-agent duplicate check: the same fact from another agent is a new unit
       // only when asked for; globally it refreshes the existing one.
       let mut dup = unit("Eve", "said", "hi", None);

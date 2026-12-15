@@ -28,8 +28,9 @@ impl StoreMemoryTool {
 }
 
 /// A tool argument as trimmed text: strings as they are, numbers and booleans
-/// printed, arrays joined with ", ". `None` for missing, null, empty or
-/// anything else.
+/// printed, arrays joined with ", ". `None` for missing, null, empty, a
+/// placeholder a model writes instead of leaving a field out ("none",
+/// "unknown", "n/a"), or anything else.
 fn arg_text(value: Option<&Value>) -> Option<String> {
   let text = match value? {
     Value::String(s) => s.trim().to_string(),
@@ -42,7 +43,14 @@ fn arg_text(value: Option<&Value>) -> Option<String> {
       .join(", "),
     _ => return None,
   };
-  (!text.is_empty()).then_some(text)
+  const PLACEHOLDERS: &[&str] = &[
+    "none", "null", "nil", "n/a", "na", "unknown", "nothing", "undefined", "-", "?",
+    "ninguno", "ninguna", "nada", "desconocido", "desconocida",
+  ];
+  if text.is_empty() || PLACEHOLDERS.contains(&text.to_lowercase().as_str()) {
+    return None;
+  }
+  Some(text)
 }
 
 impl Tool for StoreMemoryTool {
