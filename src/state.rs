@@ -85,8 +85,10 @@ pub struct AppState {
   pub api_key: Arc<Mutex<String>>,
   /// The live agent's memory extraction model (empty: its own model).
   pub memory_model: Arc<Mutex<String>>,
-  /// The live agent's `memory` switch: whether its turns store and recall.
-  pub memory_enabled: Arc<AtomicBool>,
+  /// The live agent's `memory_save` switch: facts from its turns are stored.
+  pub memory_save: Arc<AtomicBool>,
+  /// The live agent's `memory_remember` switch: its replies recall memories.
+  pub memory_remember: Arc<AtomicBool>,
   /// The live agent's `memory_recall_max`: memories recalled per reply.
   pub memory_recall_max: Arc<AtomicU64>,
   /// The live agent's `tools` list, so `live_agent_settings` keeps it.
@@ -208,7 +210,8 @@ impl AppState {
       model: Arc::new(Mutex::new(String::new())),
       api_key: Arc::new(Mutex::new(String::new())),
       memory_model: Arc::new(Mutex::new(String::new())),
-      memory_enabled: Arc::new(AtomicBool::new(true)),
+      memory_save: Arc::new(AtomicBool::new(false)),
+      memory_remember: Arc::new(AtomicBool::new(false)),
       memory_recall_max: Arc::new(AtomicU64::new(
         crate::config::DEFAULT_MEMORY_RECALL_MAX as u64,
       )),
@@ -310,7 +313,10 @@ impl AppState {
     *self.model.lock().unwrap() = agent.model.clone();
     *self.api_key.lock().unwrap() = agent.api_key.clone();
     *self.memory_model.lock().unwrap() = agent.memory_model.clone();
-    self.memory_enabled.store(agent.memory, Ordering::Relaxed);
+    self.memory_save.store(agent.memory_save, Ordering::Relaxed);
+    self
+      .memory_remember
+      .store(agent.memory_remember, Ordering::Relaxed);
     self
       .memory_recall_max
       .store(agent.memory_recall_max as u64, Ordering::Relaxed);
@@ -352,7 +358,8 @@ impl AppState {
       voice_speed: self.speed.load(Ordering::Relaxed) as f32 / 10.0,
       system_prompt_name: None,
       memory_model: self.memory_model.lock().unwrap().clone(),
-      memory: self.memory_enabled.load(Ordering::Relaxed),
+      memory_save: self.memory_save.load(Ordering::Relaxed),
+      memory_remember: self.memory_remember.load(Ordering::Relaxed),
       memory_recall_max: self.memory_recall_max.load(Ordering::Relaxed) as usize,
       tools: self.tools.lock().unwrap().clone(),
     }
@@ -472,7 +479,8 @@ mod tests {
       voice_speed: 1.5,
       system_prompt_name: None,
       memory_model: "llama3.1:8b".to_string(),
-      memory: false,
+      memory_save: true,
+      memory_remember: false,
       memory_recall_max: 5,
       tools: vec!["remember".to_string(), "web_fetch".to_string()],
     }

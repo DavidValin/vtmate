@@ -171,17 +171,19 @@ said = dijo | fue dicho por
 
 An agent whose `language` is `es` then stores facts with the Spanish names, sees them in its tool's list of allowed predicates, and gets its recalled memories worded in Spanish ("David vive en Madrid"), while the memory itself stays shared with every other agent because the stored predicate is the canonical one. A table can be partial: predicates it does not list keep their English wording. Spanish ships by default; add a table for any other language the same way. An agent whose language has no table uses the English names, with one warning in the log. The language code is the agent's `language` setting reduced to its base (`es-ES` counts as `es`).
 
-**A separate model for memory.** Extraction is a harder job than chatting, and a small conversational model often compresses facts badly. Each agent can name a `memory_model` in its `[agent]` section (or in the "Memory model" field of the `Control+S` form): a model on the same provider that runs the memory extraction and the pre-check instead of the agent's own model. Leave it empty and the agent's `model` is used.
+**A separate model for memory.** Extraction is a harder job than chatting, and a small conversational model often compresses facts badly. Each agent can name a `memory_model` in its `[agent]` section (a file-only setting, the `Control+S` form does not show it): a model on the same provider that runs the memory extraction and the pre-check instead of the agent's own model. Leave it empty and the agent's `model` is used.
 
 ```ini
 [agent]
 name = main agent
 provider = ollama
 model = llama3.2:3b
+memory_save = true
+memory_remember = true
 memory_model = llama3.1:8b
 ```
 
-**Memory per agent.** Whether an agent remembers, and how much it recalls, are the agent's own settings, in its `Control+S` form or its `[agent]` section. **Memory** (`memory = true|false`) turns extraction and recall on or off for that agent: OFF, and its turns store nothing, its replies recall nothing, and the two fields below disappear since they have no use. **Recall max** (`memory_recall_max = 3`) is how many memories go into each reply's system prompt, 0 to 10; 0 keeps storing but never recalls. Both lines are only written when they differ from the defaults (on, 3), so an agent without them remembers and recalls 3. An `enabled` or `recall_max` line left in `[memory]` from an older settings file is ignored, with a warning in the log.
+**Memory per agent.** Memory is opt-in, agent by agent, from its `Control+S` form or its `[agent]` section; the default agents come with it off. **Memory (save)** (`memory_save = true|false`) extracts the facts in what you say to that agent and stores them. **Memory (remember)** (`memory_remember = true|false`) adds the stored memories relevant to what you said to that agent's replies, and **Recall max** (`memory_recall_max = 3`, 0 to 10) is how many; the field only shows while remember is on. The two switches are written to the file on every save, like `ptt`; the count only when it differs from 3. Save without remember stores for later or for other agents; remember without save recalls what others (or an import) stored. An `enabled` or `recall_max` line left in `[memory]` from an older settings file is ignored, with a warning in the log.
 
 **Editing the memory settings in the popup.** In the `Control+S` popup, press `m` on the agent list to open the memory settings: the two switches (scope, pre-check) change with `←`/`→`, and below them the predicate table lists every predicate with its inverse and, when the running agent speaks a language that has a `[predicates-<lang>]` table, its wording in that language. `n` adds a predicate, `e` edits the selected one (its canonical name, inverse, and the translations), `d` deletes it, `Ctrl+S` or the Save button writes the sections to `~/.vtmate/settings` and applies them to the running memory at once; `Esc` goes back, asking first if there are unsaved changes.
 

@@ -66,9 +66,9 @@ pub enum Field {
   Provider,
   BaseUrl,
   Model,
-  Memory,
+  MemorySave,
+  MemoryRemember,
   MemoryRecall,
-  MemoryModel,
   Tools,
   ApiKey,
   WhisperModel,
@@ -91,10 +91,11 @@ pub const FIELDS: [Field; 18] = [
   Field::Provider,
   Field::BaseUrl,
   Field::Model,
-  Field::Memory,
-  // both hidden while Memory is OFF - see `visible_fields`
+  Field::MemorySave,
+  Field::MemoryRemember,
+  // hidden while Memory (remember) is OFF - see `visible_fields`. The
+  // agent's `memory_model` is a file-only setting, not shown here.
   Field::MemoryRecall,
-  Field::MemoryModel,
   Field::Tools,
   Field::ApiKey,
   Field::WhisperModel,
@@ -672,7 +673,6 @@ fn form_key(ui: &mut SettingsUi, k: &KeyEvent) {
     field,
     Some(Field::Name)
       | Some(Field::BaseUrl)
-      | Some(Field::MemoryModel)
       | Some(Field::Tools)
       | Some(Field::ApiKey)
       | Some(Field::WhisperModel)
@@ -1061,7 +1061,8 @@ fn step_value(ui: &mut SettingsUi, field: Field, direction: i32) {
       draft.whisper_model_path = cycle(&whisper_options, &draft.whisper_model_path, direction);
     }
     Field::Ptt => draft.ptt = !draft.ptt,
-    Field::Memory => draft.memory = !draft.memory,
+    Field::MemorySave => draft.memory_save = !draft.memory_save,
+    Field::MemoryRemember => draft.memory_remember = !draft.memory_remember,
     Field::MemoryRecall => {
       draft.memory_recall_max = if direction > 0 {
         (draft.memory_recall_max + 1).min(crate::config::MEMORY_RECALL_MAX_LIMIT)
@@ -1137,9 +1138,9 @@ impl Field {
       Field::Provider => "LLM provider",
       Field::BaseUrl => "Base url",
       Field::Model => "LLM model",
-      Field::Memory => "Memory",
+      Field::MemorySave => "Memory (save)",
+      Field::MemoryRemember => "Memory (remember)",
       Field::MemoryRecall => "Recall max",
-      Field::MemoryModel => "Memory model",
       Field::Tools => "Tools",
       Field::ApiKey => "Api key",
       Field::WhisperModel => "Whisper model",
@@ -1161,9 +1162,9 @@ impl Field {
       Field::Provider => "←/→ where the answers come from; hosted ones need an api key",
       Field::BaseUrl => "host and port of a local server, empty for a hosted provider's default",
       Field::Model => "model name as the provider spells it, e.g. llama3.2:3b",
-      Field::Memory => "←/→ ON remembers facts from this agent's turns and recalls them, OFF leaves memory out for it",
-      Field::MemoryRecall => "←/→ memories recalled into each reply's prompt (0 to 10); 0 stores but never recalls",
-      Field::MemoryModel => "model that extracts memories, on the same provider; empty uses the LLM model",
+      Field::MemorySave => "←/→ ON extracts the facts in what you say to this agent and stores them",
+      Field::MemoryRemember => "←/→ ON adds the stored memories relevant to what you said to this agent's replies",
+      Field::MemoryRecall => "←/→ memories recalled into each reply's prompt (0 to 10)",
       Field::Tools => "type to filter, ↑/↓ pick a tool, TAB or ENTER adds it; a comma separates them",
       Field::ApiKey => "hosted providers only; empty falls back to the provider's env var",
       Field::WhisperModel => "path of the whisper .bin used to transcribe (applies on restart)",
@@ -1190,7 +1191,8 @@ impl Field {
         | Field::Voice
         | Field::Provider
         | Field::Ptt
-        | Field::Memory
+        | Field::MemorySave
+        | Field::MemoryRemember
         | Field::MemoryRecall
     )
   }
@@ -1201,7 +1203,6 @@ fn field_text(agent: &AgentSettings, field: Field) -> String {
     Field::Name => agent.name.clone(),
     Field::BaseUrl => agent.baseurl.clone(),
     Field::Model => agent.model.clone(),
-    Field::MemoryModel => agent.memory_model.clone(),
     Field::ApiKey => agent.api_key.clone(),
     Field::WhisperModel => agent.whisper_model_path.clone(),
     Field::SystemPrompt => agent.system_prompt.clone(),
@@ -1220,7 +1221,6 @@ fn set_field_text(ui: &mut SettingsUi, field: Field, value: String) {
     Field::Name => draft.name = value,
     Field::BaseUrl => draft.baseurl = value,
     Field::Model => draft.model = value,
-    Field::MemoryModel => draft.memory_model = value,
     Field::ApiKey => draft.api_key = value,
     Field::WhisperModel => draft.whisper_model_path = value,
     Field::SystemPrompt => draft.system_prompt = value,
@@ -1509,8 +1509,8 @@ fn visible_fields(agent: &AgentSettings) -> Vec<Field> {
   // vtmate's own to redirect either
   let hide_base_url = hide_api_key || crate::llm::is_cloud_provider(&p);
   let hide_live_only = agent.ptt;
-  // recall count and memory model are pointless for an agent whose memory is off
-  let hide_memory_details = !agent.memory;
+  // a recall count means nothing while the agent does not recall
+  let hide_recall = !agent.memory_remember;
   FIELDS
     .iter()
     .copied()
@@ -1518,7 +1518,7 @@ fn visible_fields(agent: &AgentSettings) -> Vec<Field> {
       !(hide_api_key && *f == Field::ApiKey)
         && !(hide_base_url && *f == Field::BaseUrl)
         && !(hide_live_only && matches!(f, Field::Threshold | Field::EndSilence))
-        && !(hide_memory_details && matches!(f, Field::MemoryRecall | Field::MemoryModel))
+        && !(hide_recall && *f == Field::MemoryRecall)
     })
     .collect()
 }
@@ -1575,7 +1575,8 @@ fn default_agent() -> AgentSettings {
     model: "llama3.2:3b".to_string(),
     api_key: String::new(),
     memory_model: String::new(),
-    memory: true,
+    memory_save: false,
+    memory_remember: false,
     memory_recall_max: crate::config::DEFAULT_MEMORY_RECALL_MAX,
     system_prompt: "You are a helpful assistant.".to_string(),
     ptt: true,
@@ -1682,7 +1683,7 @@ pub(crate) fn draw_frame<W: Write>(
 
 /// Share of the terminal height the memory popups may take: they list many
 /// rows and would otherwise cover the whole screen.
-pub(crate) const MEMORY_POPUP_HEIGHT_PCT: u16 = 85;
+pub(crate) const MEMORY_POPUP_HEIGHT_PCT: u16 = 60;
 
 /// Rows a popup drawn with `draw_frame_pct(.., height_pct)` has for its body
 /// lines plus footer, so a screen can size its own scrolling to the frame.
@@ -2314,10 +2315,15 @@ fn field_value(
         let at = options.iter().position(|o| *o == agent.model);
         (agent.model.clone(), options, at)
       }
-      Field::Memory => {
+      Field::MemorySave | Field::MemoryRemember => {
+        let on = if field == Field::MemorySave {
+          agent.memory_save
+        } else {
+          agent.memory_remember
+        };
         let options = vec!["OFF".to_string(), "ON".to_string()];
-        let value = if agent.memory { "ON" } else { "OFF" }.to_string();
-        (value, options, Some(agent.memory as usize))
+        let value = if on { "ON" } else { "OFF" }.to_string();
+        (value, options, Some(on as usize))
       }
       Field::MemoryRecall => {
         let options: Vec<String> = (0..=crate::config::MEMORY_RECALL_MAX_LIMIT)
@@ -2488,7 +2494,8 @@ fn move_prompt_caret_row(text: &str, caret: usize, room: usize, down: bool) -> O
 }
 
 /// Label column width every form row's field name is cut/padded to.
-const FORM_LABEL_WIDTH: usize = 15;
+// wide enough for "Memory (remember)", the longest label
+const FORM_LABEL_WIDTH: usize = 17;
 
 /// Room left for a field's value once `FORM_LABEL_WIDTH` and the space after
 /// it are taken from `inner` (the popup's full interior width).
@@ -3334,7 +3341,7 @@ fn memory_lines(ui: &SettingsUi, inner: usize, rows: u16) -> (String, Vec<String
     ),
     switch("Pre-check", if m.precheck { "ON" } else { "OFF" }, me.cursor == 1),
     format!(
-      "{}on/off and how many memories a reply recalls: per agent, in its form (Memory, Recall max){}",
+      "{}saving, recalling and how much is recalled: per agent, in its form (Memory (save), Memory (remember), Recall max){}",
       DIM, OFF
     ),
     String::new(),
@@ -3793,23 +3800,30 @@ mod tools_field_tests {
   }
 
   #[test]
-  fn memory_switch_hides_the_memory_details_and_round_trips() {
+  fn memory_switches_start_off_and_remember_reveals_the_recall_count() {
     let mut ui = ui_on_tools("");
-    assert!(ui.form.fields().contains(&Field::MemoryModel));
-    assert!(ui.form.fields().contains(&Field::MemoryRecall));
-    ui.form.cursor = ui.form.fields().iter().position(|f| *f == Field::Memory).unwrap();
-    form_key(&mut ui, &press(KeyCode::Left));
-    assert!(!ui.form.draft.memory);
-    assert!(!ui.form.fields().contains(&Field::MemoryModel));
+    assert!(!ui.form.draft.memory_save && !ui.form.draft.memory_remember, "memory is opt-in");
     assert!(!ui.form.fields().contains(&Field::MemoryRecall));
+    assert!(ui.form.fields().contains(&Field::MemorySave));
+    assert!(ui.form.fields().contains(&Field::MemoryRemember));
+    // the save switch is independent of the recall count
+    ui.form.cursor = ui.form.fields().iter().position(|f| *f == Field::MemorySave).unwrap();
     form_key(&mut ui, &press(KeyCode::Right));
-    assert!(ui.form.draft.memory);
-    assert!(ui.form.fields().contains(&Field::MemoryModel));
+    assert!(ui.form.draft.memory_save);
+    assert!(!ui.form.fields().contains(&Field::MemoryRecall));
+    ui.form.cursor = ui.form.fields().iter().position(|f| *f == Field::MemoryRemember).unwrap();
+    form_key(&mut ui, &press(KeyCode::Right));
+    assert!(ui.form.draft.memory_remember);
+    assert!(ui.form.fields().contains(&Field::MemoryRecall));
+    form_key(&mut ui, &press(KeyCode::Left));
+    assert!(!ui.form.draft.memory_remember);
+    assert!(!ui.form.fields().contains(&Field::MemoryRecall));
   }
 
   #[test]
   fn recall_max_steps_between_zero_and_the_limit() {
     let mut ui = ui_on_tools("");
+    ui.form.draft.memory_remember = true;
     ui.form.cursor = ui.form.fields().iter().position(|f| *f == Field::MemoryRecall).unwrap();
     assert_eq!(ui.form.draft.memory_recall_max, crate::config::DEFAULT_MEMORY_RECALL_MAX);
     form_key(&mut ui, &press(KeyCode::Right));

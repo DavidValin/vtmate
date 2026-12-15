@@ -612,7 +612,7 @@ pub fn conversation_thread(
         let in_debate = GLOBAL_STATE
           .get()
           .map_or(false, |s| s.debate_enabled.load(Ordering::SeqCst));
-        let system_prompt = if in_debate || !state.memory_enabled.load(Ordering::Relaxed) {
+        let system_prompt = if in_debate || !state.memory_remember.load(Ordering::Relaxed) {
           system_prompt
         } else {
           let agent = state.agent_name.lock().unwrap().clone();
@@ -1283,7 +1283,7 @@ fn react_loop_inner(
   let system_prompt = settings.system_prompt.replace("\\n", "\n");
   let system_prompt = augment_system_prompt(system_prompt, available_tools);
   // Long-term memory recall: conversation mode only, never inside a debate.
-  let system_prompt = if state.debate_enabled.load(Ordering::SeqCst) || !settings.memory {
+  let system_prompt = if state.debate_enabled.load(Ordering::SeqCst) || !settings.memory_remember {
     system_prompt
   } else {
     crate::memory::augment_system_prompt(
@@ -1799,7 +1799,7 @@ fn handle_reply(
   // Build messages for LLM. Long-term memory recall goes into the system
   // prompt in conversation mode only, never inside a debate.
   let system_prompt = settings.system_prompt.clone();
-  let system_prompt = if state.debate_enabled.load(Ordering::SeqCst) || !settings.memory {
+  let system_prompt = if state.debate_enabled.load(Ordering::SeqCst) || !settings.memory_remember {
     system_prompt
   } else {
     crate::memory::augment_system_prompt(

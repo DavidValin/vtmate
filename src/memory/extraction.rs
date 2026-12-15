@@ -25,7 +25,7 @@ pub fn spawn(
   interrupt_counter: &Arc<AtomicU64>,
   my_interrupt: u64,
 ) {
-  if !settings.memory {
+  if !settings.memory_save {
     return;
   }
   // Extraction is a tool call: providers that cannot carry one (anthropic-api,

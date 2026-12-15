@@ -35,13 +35,17 @@ pub struct AgentSettings {
   /// model. A small conversational model is often too weak an extractor.
   #[serde(default)]
   pub memory_model: String,
-  /// Whether this agent's turns store and recall memories. `[memory] enabled`
-  /// in the settings file is the master switch; this turns memory off for one
-  /// agent (`memory = false` in its section). On when the line is absent.
-  #[serde(default = "default_memory_on", deserialize_with = "bool_from_str_or_bool")]
-  pub memory: bool,
-  /// Memories recalled into this agent's system prompt per reply. 0 stores
-  /// but never recalls. 3 when the line is absent.
+  /// Whether facts are extracted from this agent's turns and stored
+  /// (`memory_save = true|false`). Memory is opt-in: off when the line is absent.
+  #[serde(default, deserialize_with = "bool_from_str_or_bool")]
+  pub memory_save: bool,
+  /// Whether this agent's replies get the stored memories relevant to what
+  /// was said added to their system prompt (`memory_remember = true|false`).
+  /// Off when the line is absent.
+  #[serde(default, deserialize_with = "bool_from_str_or_bool")]
+  pub memory_remember: bool,
+  /// Memories recalled into this agent's system prompt per reply, while
+  /// `memory_remember` is on. 3 when the line is absent.
   #[serde(default = "default_memory_recall_max")]
   pub memory_recall_max: usize,
   pub system_prompt: String,
@@ -61,8 +65,8 @@ pub struct AgentSettings {
   pub tools: Vec<String>,
 }
 
-/// Spelled out rather than derived so that `memory` starts on, like a
-/// section with no `memory` line; everything else is empty, off or zero.
+/// Spelled out rather than derived so that `memory_recall_max` starts at its
+/// file default; everything else is empty, off or zero, memory included.
 impl Default for AgentSettings {
   fn default() -> Self {
     AgentSettings {
@@ -75,7 +79,8 @@ impl Default for AgentSettings {
       model: String::new(),
       api_key: String::new(),
       memory_model: String::new(),
-      memory: true,
+      memory_save: false,
+      memory_remember: false,
       memory_recall_max: DEFAULT_MEMORY_RECALL_MAX,
       system_prompt: String::new(),
       ptt: false,
@@ -87,10 +92,6 @@ impl Default for AgentSettings {
       tools: Vec::new(),
     }
   }
-}
-
-fn default_memory_on() -> bool {
-  true
 }
 
 /// Memories recalled per reply when an agent does not say.
@@ -699,8 +700,9 @@ pub enum MemoryScope {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemorySettings {
   /// Whose memories a turn sees; units are tagged with their agent either way.
-  /// (Whether an agent uses memory at all, and how many memories it recalls,
-  /// are the agent's own `memory` and `memory_recall_max` settings.)
+  /// (Whether an agent saves and recalls memories, and how many it recalls,
+  /// are the agent's own `memory_save`, `memory_remember` and
+  /// `memory_recall_max` settings.)
   pub scope: MemoryScope,
   /// Ask the model a yes/no "is there a fact here?" question before running
   /// the extraction with tools. One extra short call per turn; much better
@@ -759,7 +761,7 @@ pub fn parse_memory_settings(text: &str) -> Result<MemorySettings, Error> {
           crate::log::log(
             "warning",
             &format!(
-              "[memory] {key} is ignored: whether an agent remembers, and how many memories it recalls, are now set per [agent] (memory, memory_recall_max) - see Control+S"
+              "[memory] {key} is ignored: whether an agent saves and recalls memories, and how many it recalls, are now set per [agent] (memory_save, memory_remember, memory_recall_max) - see Control+S"
             ),
           );
         }
@@ -895,9 +897,9 @@ pub fn memory_sections_text(m: &MemorySettings) -> String {
   let mut out = format!(
     "[memory]\n\
      # Long-term memory: facts extracted from each conversation turn, recalled\n\
-     # by meaning before the next reply. Whether an agent remembers at all, and\n\
-     # how many memories it recalls per reply, are set per agent (`memory` and\n\
-     # `memory_recall_max` in its [agent] section, or the Control+S form).\n\
+     # by meaning before the next reply. Memory is opt-in per agent: `memory_save`,\n\
+     # `memory_remember` and `memory_recall_max` in its [agent] section, or the\n\
+     # Memory switches of the Control+S form.\n\
      # Whose memories an agent recalls: `global` (every agent shares them, they\n\
      # are facts about you) or `agent` (each agent only recalls, refreshes and\n\
      # forgets what was stored during its own turns). Every memory is tagged\n\
@@ -2076,6 +2078,8 @@ end_silence_ms = 2500
 ptt = true
 whisper_model_path = ~/.whisper-models/ggml-tiny.bin
 tools = web_fetch
+memory_save = false
+memory_remember = false
 
 [agent]
 name = explainer
@@ -2092,6 +2096,8 @@ end_silence_ms = 2500
 ptt = true
 whisper_model_path = ~/.whisper-models/ggml-tiny.bin
 tools = web_fetch
+memory_save = false
+memory_remember = false
 
 [agent]
 name = planner
@@ -2108,6 +2114,8 @@ end_silence_ms = 2000
 ptt = true
 whisper_model_path = ~/.whisper-models/ggml-tiny.bin
 tools = web_fetch
+memory_save = false
+memory_remember = false
 
 [agent]
 name = Ptahhotep
@@ -2124,6 +2132,8 @@ end_silence_ms = 2500
 ptt = true
 whisper_model_path = ~/.whisper-models/ggml-tiny.bin
 tools = web_fetch
+memory_save = false
+memory_remember = false
 
 [agent]
 name = Aristoteles
@@ -2140,6 +2150,8 @@ end_silence_ms = 2500
 ptt = true
 whisper_model_path = ~/.whisper-models/ggml-tiny.bin
 tools = web_fetch
+memory_save = false
+memory_remember = false
 
 [agent]
 name = Budda
@@ -2156,6 +2168,8 @@ end_silence_ms = 2500
 ptt = true
 whisper_model_path = ~/.whisper-models/ggml-tiny.bin
 tools = web_fetch
+memory_save = false
+memory_remember = false
 
 [agent]
 name = Jesus Christ
@@ -2332,10 +2346,10 @@ pub fn save_settings(agents_path: &std::path::Path, agents: &[AgentSettings]) ->
     if !agent.memory_model.trim().is_empty() {
       out.push_str(&format!("memory_model = {}\n", agent.memory_model.trim()));
     }
-    // on and 3 are the defaults, so only the exceptions are written
-    if !agent.memory {
-      out.push_str("memory = false\n");
-    }
+    // the two memory switches are always written, like `ptt`, so the file
+    // shows them; the recall count only when it is not the default
+    out.push_str(&format!("memory_save = {}\n", agent.memory_save));
+    out.push_str(&format!("memory_remember = {}\n", agent.memory_remember));
     if agent.memory_recall_max != DEFAULT_MEMORY_RECALL_MAX {
       out.push_str(&format!("memory_recall_max = {}\n", agent.memory_recall_max));
     }
