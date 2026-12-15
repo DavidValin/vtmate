@@ -50,15 +50,23 @@ pub fn spawn(
   }
   let target = crate::llm::LlmTarget::from_settings(settings);
   let language = settings.language.clone();
+  let agent = settings.name.clone();
   let interrupt_counter = interrupt_counter.clone();
   // The reply is in the history by now: the last turns give the extractor
-  // the context to resolve "it", "there", "yes, do that".
-  let history_tail: Vec<ChatMessage> = {
+  // the context to resolve "it", "there", "yes, do that". The index of the
+  // user message ties the stored facts to this turn, for Undo.
+  let (history_tail, user_idx): (Vec<ChatMessage>, usize) = {
     let hist = conversation_history.lock().unwrap();
+    let Some(user_idx) = hist.iter().rposition(|m| m.role == "user") else {
+      return;
+    };
     let start = hist.len().saturating_sub(MESSAGES);
-    hist[start..].to_vec()
+    (hist[start..].to_vec(), user_idx)
   };
   std::thread::spawn(move || {
+    // Tool calls run on this thread: journal them under this turn, tagged
+    // with the agent.
+    let _scope = crate::memory::journal::begin(user_idx, &agent);
     let rt = tokio::runtime::Builder::new_current_thread()
       .enable_all()
       .build()

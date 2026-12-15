@@ -6,7 +6,9 @@ as *knowledge units* and recalled by meaning.
 ## 1. Data model
 
 - **KnowledgeUnit**: `subject`, `predicate` (name + inverse), `object`,
-  optional `location`, `timestamp`.
+  optional `location`, `timestamp`, and `agent`, the name of the agent whose
+  turn stored it (empty for the CLI). Units written before the field existed
+  decode with an empty agent (`decode_unit`).
 - Each unit has a **sentence embedding** of
   `"<subject> <predicate> <object>[ in <location>]"`, produced by
   `intfloat/multilingual-e5-small` (int8 ONNX, 384 dimensions, ~100
@@ -21,7 +23,7 @@ as *knowledge units* and recalled by meaning.
 | `store/` | sled database (one process at a time: sled takes an exclusive lock) |
 | `store` tree `units` | id (u64 big-endian) → bincode(KnowledgeUnit) |
 | `store` tree `embeddings` | id → f32 little-endian bytes |
-| `store` trees `idx_subject`, `idx_predicate`, `idx_object`, `idx_location` | `lower(value) 0x00 id` → empty. Exact, case-insensitive lookups are a prefix scan |
+| `store` trees `idx_subject`, `idx_predicate`, `idx_object`, `idx_location`, `idx_agent` | `lower(value) 0x00 id` → empty. Exact, case-insensitive lookups are a prefix scan |
 | `store` tree `meta` | `next_id`, `dim` |
 | `index.hnsw.graph`, `index.hnsw.data` | HNSW graph over the embeddings (hnsw_rs dump, cosine distance) |
 | `embedding-model/` | `model.onnx` + `tokenizer.json`, extracted from the binary at startup (`assets.rs`); override with `VTMATE_MEMORY_EMBEDDING_DIRECTORY` |
@@ -103,6 +105,7 @@ depend on the rest of the crate.
 --get-memories-by-predicate <P>
 --get-memories-by-object <O>
 --get-memories-by-location <L>
+--get-memories-by-agent <A>          stored during that agent's turns
 --query-memory <TEXT>                nearest units with their cosine distance
 ```
 
@@ -118,6 +121,7 @@ Two sections of `~/.vtmate/settings` (defaults written into a fresh file by
 [memory]
 enabled = true        # store after each reply, recall before the next one
 recall_max = 3        # memories injected into the system prompt per turn
+scope = global        # global | agent
 
 [predicates]
 said = was said by    # predicate = inverse, one per line
@@ -147,3 +151,36 @@ a subject, optionally narrowed by predicate and object (`memory::forget_units`
 → `Memory::find` + `Memory::remove_many`). hnsw_rs cannot delete a point, so a
 deletion rebuilds the graph from the remaining embeddings and rewrites the dump
 (or removes it when the store is empty).
+
+## 9. Undo
+
+`src/memory/journal.rs`. Every memory change made for a turn (stored,
+refreshed or forgotten units, from the extractor or from tools the reply
+called) is recorded against the history index of that turn's user message,
+inside a per-thread `TurnScope`. `handle_undo` calls `journal::undo_from(len)`
+after popping: changes whose user message is no longer in the history are
+reverted in reverse order (added units removed, refreshed units restored with
+their previous fields, forgotten units re-embedded and stored), and the UI
+shows "N memory changes reverted". A change still arriving from an extraction
+of an undone turn is reverted on the spot. A new conversation clears the
+journal; the memories themselves stay.
+
+## 10. Scope: one store, tagged by agent
+
+All agents share the store. Each unit carries the `agent` that stored it (the
+turn's agent, carried on the journal's `TurnScope`; `journal::current_agent`),
+and `idx_agent` indexes it. `[memory] scope` (`config::MemoryScope`) decides
+what a turn sees:
+
+- `global` (default): recall searches every unit; a repeated fact refreshes
+  the existing unit whichever agent stored it; `forget_memory` matches every
+  agent's units.
+- `agent`: `recall` filters to the turn's agent (searching a wider
+  neighbourhood first, since the filter runs after the nearest-neighbour
+  step); `store_with(.., per_agent = true)` only treats the same agent's unit
+  as a duplicate, so each agent keeps its own copy; `forget_units` only removes
+  the agent's own units.
+
+The tag is written in both modes, so the setting can change later without
+losing information. `--get-memories-by-agent` lists one agent's units, and
+every CLI line is prefixed `[agent]`.

@@ -369,6 +369,9 @@ impl AppState {
     // `save_enabled`/`save_html_enabled` in daemon-mode reset paths).
     crate::playback::clear_wav_tx();
     crate::html_export::reset();
+    // Memories stay (they are long-term), but nothing before this point can
+    // be undone any more.
+    crate::memory::journal::clear();
   }
 }
 

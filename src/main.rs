@@ -703,6 +703,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     || args.get_memories_by_predicate.is_some()
     || args.get_memories_by_object.is_some()
     || args.get_memories_by_location.is_some()
+    || args.get_memories_by_agent.is_some()
     || args.query_memory.is_some()
   {
     // Plain line-oriented output: raw mode was switched on above and would
@@ -1202,7 +1203,7 @@ fn run_clone_voice_cli(voice_name: &str, language: &str, wav_file: &str, ref_tex
 /// with their cosine distance (0 = identical) regardless of the recall
 /// threshold, so the threshold can be tuned against real data.
 fn run_memory_cli(args: &config::Args) -> i32 {
-  use crate::memory::{Memory, with_memory};
+  use crate::memory::with_memory;
 
   let lines: anyhow::Result<Vec<String>> = if let Some(query) = &args.query_memory {
     crate::embedding::embed_query(query).and_then(|embedding| {
@@ -1213,7 +1214,7 @@ fn run_memory_cli(args: &config::Args) -> i32 {
             format!(
               "{:.3}  {}",
               h.distance,
-              Memory::build_context_from_units(&[h.unit])
+              describe_memory(&h.unit)
             )
           })
           .collect()
@@ -1229,6 +1230,8 @@ fn run_memory_cli(args: &config::Args) -> i32 {
         m.get_by_predicate(p)
       } else if let Some(o) = &args.get_memories_by_object {
         m.get_by_object(o)
+      } else if let Some(a) = &args.get_memories_by_agent {
+        m.get_by_agent(a)
       } else if let Some(l) = &args.get_memories_by_location {
         m.get_by_location(l)
       } else {
@@ -1238,7 +1241,7 @@ fn run_memory_cli(args: &config::Args) -> i32 {
     .map(|units| {
       units
         .into_iter()
-        .map(|u| Memory::build_context_from_units(&[u]))
+        .map(|u| describe_memory(&u))
         .collect()
     })
   };
@@ -1264,5 +1267,16 @@ fn run_memory_cli(args: &config::Args) -> i32 {
       eprintln!("memory error: {e:#}");
       1
     }
+  }
+}
+
+/// One memory as the CLI prints it: the unit line, prefixed with the agent that
+/// stored it when known.
+fn describe_memory(unit: &crate::memory::KnowledgeUnit) -> String {
+  let line = crate::memory::Memory::build_context_from_units(std::slice::from_ref(unit));
+  if unit.agent.trim().is_empty() {
+    line
+  } else {
+    format!("[{}] {}", unit.agent, line)
   }
 }

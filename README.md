@@ -574,6 +574,7 @@ Settings, in `~/.vtmate/settings`:
 [memory]
 enabled = true        # store after each reply, recall before the next one
 recall_max = 3        # memories injected into the system prompt per turn
+scope = global        # global | agent, see below
 
 [predicates]
 # predicate = inverse. The model may only use these predicates when it stores
@@ -586,6 +587,13 @@ likes = is liked by
 
 A fresh settings file comes with the full default list (events such as `said`, `wanted`, `planned`, and states such as `is`, `has`, `likes`, `lives in`, `works at`). Edit, add or remove lines freely; without the section the defaults apply.
 
+**Scope.** There is one memory store for all your agents, and every memory is tagged with the agent whose turn stored it. `scope` decides what an agent gets to see:
+
+* `global` (default): every agent recalls every memory. Right when the memories are facts about you that should follow you from the planner to the explainer.
+* `agent`: an agent recalls only the memories stored during its own turns, the same fact stored by two agents is kept once per agent, and `forget_memory` only removes the current agent's copy. Right for role-play or debate agents whose "facts" belong to their persona.
+
+Switching between the two loses nothing, since the tag is always stored: memories from before the switch simply become visible or hidden according to the new rule.
+
 Inspect the memory from the command line:
 
 ```
@@ -594,8 +602,11 @@ vtmate --get-memories-by-subject "David"       # exact lookups, case-insensitive
 vtmate --get-memories-by-predicate "lives in"  # also by inverse: "is home of"
 vtmate --get-memories-by-object "Madrid"
 vtmate --get-memories-by-location "Spain"
+vtmate --get-memories-by-agent "main agent"    # stored during that agent's turns
 vtmate --query-memory "where does David live"  # nearest memories, with their distance
 ```
+
+Each printed memory is prefixed with the agent that stored it, as `[main agent] David lives in Madrid (in Spain, 2026-12-15 10:42)`. Undo (the same key that reverts the last message) also reverts the memories that message produced.
 
 Environment overrides: `VTMATE_MEMORY_DIRECTORY` (the store) and `VTMATE_MEMORY_EMBEDDING_DIRECTORY` (the embedding model files).
 

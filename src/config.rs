@@ -127,6 +127,10 @@ pub struct Args {
   #[arg(long, value_name="LOCATION", action=clap::ArgAction::Set)]
   pub get_memories_by_location: Option<String>,
 
+  /// Get memories stored during a given agent's turns
+  #[arg(long, value_name="AGENT", action=clap::ArgAction::Set)]
+  pub get_memories_by_agent: Option<String>,
+
   /// Query memory using embeddings and print results
   #[arg(long, value_name="QUERY", action=clap::ArgAction::Set)]
   pub query_memory: Option<String>,
@@ -594,6 +598,15 @@ fn clean_ini_block(block: &str) -> String {
   clean_section
 }
 
+/// `[memory] scope`: whose memories an agent recalls (and may forget).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryScope {
+  /// Every agent recalls everything: memories are about the user.
+  Global,
+  /// Each agent recalls only what was stored during its own turns.
+  Agent,
+}
+
 /// `[memory]` and `[predicates]` sections of the settings file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MemorySettings {
@@ -601,6 +614,8 @@ pub struct MemorySettings {
   pub enabled: bool,
   /// Memories injected into the system prompt per turn.
   pub recall_max: usize,
+  /// Whose memories a turn sees; units are tagged with their agent either way.
+  pub scope: MemoryScope,
   /// `(predicate, inverse)` pairs the LLM may store memories with, in file
   /// order. The inverse phrases the same fact from the object's side.
   pub predicates: Vec<(String, String)>,
@@ -611,6 +626,7 @@ impl Default for MemorySettings {
     Self {
       enabled: true,
       recall_max: 3,
+      scope: MemoryScope::Global,
       predicates: crate::memory::DEFAULT_PREDICATES
         .iter()
         .map(|(p, i)| (p.to_string(), i.to_string()))
@@ -650,9 +666,21 @@ pub fn parse_memory_settings(text: &str) -> Result<MemorySettings, Error> {
             ))
           })?
         }
+        "scope" => {
+          m.scope = match value.trim().to_ascii_lowercase().as_str() {
+            "global" => MemoryScope::Global,
+            "agent" => MemoryScope::Agent,
+            other => {
+              return Err(Error::msg(format!(
+                "[memory] scope must be 'global' or 'agent', got '{}'",
+                other
+              )));
+            }
+          }
+        }
         other => {
           return Err(Error::msg(format!(
-            "[memory] unknown setting '{}' (known: enabled, recall_max)",
+            "[memory] unknown setting '{}' (known: enabled, recall_max, scope)",
             other
           )));
         }
@@ -709,6 +737,11 @@ pub fn default_memory_sections() -> String {
      enabled = true\n\
      # Memories injected into the system prompt per turn.\n\
      recall_max = 3\n\
+     # Whose memories an agent recalls: `global` (every agent shares them, they\n\
+     # are facts about you) or `agent` (each agent only recalls, refreshes and\n\
+     # forgets what was stored during its own turns). Every memory is tagged\n\
+     # with the agent that stored it either way, so this can be changed later.\n\
+     scope = global\n\
      \n\
      [predicates]\n\
      # predicate = inverse. The LLM may only use these predicates when it stores\n\
@@ -2544,10 +2577,11 @@ mod memory_settings_tests {
 
   #[test]
   fn parses_memory_and_predicates() {
-    let text = "[memory]\nenabled = no\nrecall_max = 5\n\n[predicates]\n# comment\nSaid = was said BY\nlives in = is home of\nis =\n";
+    let text = "[memory]\nenabled = no\nrecall_max = 5\nscope = Agent\n\n[predicates]\n# comment\nSaid = was said BY\nlives in = is home of\nis =\n";
     let m = parse_memory_settings(text).unwrap();
     assert!(!m.enabled);
     assert_eq!(m.recall_max, 5);
+    assert_eq!(m.scope, MemoryScope::Agent);
     assert_eq!(
       m.predicates,
       vec![
@@ -2565,6 +2599,7 @@ mod memory_settings_tests {
     assert!(parse_memory_settings("[memory]\nenabled = maybe\n").is_err());
     assert!(parse_memory_settings("[memory]\nrecall_max = many\n").is_err());
     assert!(parse_memory_settings("[memory]\nrecal_max = 2\n").is_err());
+    assert!(parse_memory_settings("[memory]\nscope = mine\n").is_err());
     assert!(parse_memory_settings("[predicates]\nsaid = a\nsaid = b\n").is_err());
     assert!(parse_memory_settings("[predicates]\n= inverse only\n").is_err());
     assert!(parse_memory_settings("[predicates]\n# nothing\n").is_err());

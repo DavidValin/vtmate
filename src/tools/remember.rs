@@ -38,7 +38,8 @@ impl Tool for RememberTool {
       .ok_or("Missing or invalid 'query'")?;
 
     // Same relevance-filtered recall the system prompt uses, a little wider.
-    let recalled = crate::memory::recall_text(query, 5)?;
+    let agent = crate::memory::journal::current_agent().unwrap_or_default();
+    let recalled = crate::memory::recall_text(query, 5, &agent)?;
     if recalled.is_empty() {
       return Ok("No stored memories are relevant to this query.".to_string());
     }

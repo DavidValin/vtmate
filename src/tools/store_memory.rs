@@ -78,6 +78,8 @@ impl Tool for StoreMemoryTool {
       object: object.to_string(),
       location,
       timestamp,
+      // The agent whose turn is running this tool (empty outside a turn).
+      agent: crate::memory::journal::current_agent().unwrap_or_default(),
     };
 
     // Embed and persist through the process-wide store
@@ -93,7 +95,7 @@ impl Tool for StoreMemoryTool {
     };
     Ok(match crate::memory::remember_unit(unit)? {
       crate::memory::Stored::New(_) => format!("Stored memory: {fact}{note}"),
-      crate::memory::Stored::Refreshed(_) => {
+      crate::memory::Stored::Refreshed { .. } => {
         format!("Already known, refreshed instead of duplicating: {fact}{note}")
       }
     })

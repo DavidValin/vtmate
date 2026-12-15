@@ -122,6 +122,58 @@ fn store_recall_and_forget_through_the_tools() {
   .unwrap();
   ForgetMemoryTool::new().handle(&json!({ "subject": "Ana" })).unwrap();
 
+  // Undo journal: changes made inside a turn scope are reverted once that
+  // turn's user message (index 7 here) is no longer in the history.
+  {
+    let _scope = crate::memory::journal::begin(7, "tester");
+    StoreMemoryTool::new()
+      .handle(&json!({ "subject": "Ana", "predicate": "likes", "object": "tea" }))
+      .unwrap();
+    // a refresh of an existing fact, with a new location
+    StoreMemoryTool::new()
+      .handle(&json!({ "subject": "David", "predicate": "lives in", "object": "Madrid", "location": "Portugal" }))
+      .unwrap();
+    // and a forget
+    ForgetMemoryTool::new()
+      .handle(&json!({ "subject": "David", "predicate": "likes" }))
+      .unwrap();
+  }
+  crate::memory::with_memory(|m| {
+    assert_eq!(m.get_by_subject("Ana").len(), 1);
+    assert_eq!(m.get_by_location("portugal").len(), 1);
+    assert!(m.get_by_predicate("likes").len() == 1, "only Ana likes tea now");
+    Ok(())
+  })
+  .unwrap();
+  assert_eq!(crate::memory::journal::undo_from(8), 0, "turn 7 is still in a history of 8");
+  assert_eq!(crate::memory::journal::undo_from(7), 3);
+  crate::memory::with_memory(|m| {
+    assert!(m.get_by_subject("Ana").is_empty(), "added fact removed");
+    assert_eq!(m.get_by_location("spain").len(), 1, "refresh rolled back");
+    assert!(m.get_by_location("portugal").is_empty());
+    assert_eq!(m.get_by_object("coffee").len(), 1, "forgotten fact restored");
+    assert_eq!(m.len(), 2);
+    Ok(())
+  })
+  .unwrap();
+  // A change landing after its turn was undone is reverted on the spot.
+  {
+    let _scope = crate::memory::journal::begin(7, "tester");
+    StoreMemoryTool::new()
+      .handle(&json!({ "subject": "Ana", "predicate": "likes", "object": "tea" }))
+      .unwrap();
+    assert_eq!(crate::memory::journal::undo_from(7), 1);
+    StoreMemoryTool::new()
+      .handle(&json!({ "subject": "Ana", "predicate": "likes", "object": "mate" }))
+      .unwrap();
+  }
+  crate::memory::with_memory(|m| {
+    assert!(m.get_by_subject("Ana").is_empty(), "late change for an undone turn is taken back");
+    Ok(())
+  })
+  .unwrap();
+  crate::memory::journal::clear();
+
   // Forget: narrowed, nothing, then everything about the subject.
   let forgot = ForgetMemoryTool::new()
     .handle(&json!({ "subject": "david", "predicate": "likes" }))

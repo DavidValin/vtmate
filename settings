@@ -13,6 +13,11 @@ llm_background_reset = ctrl+q
 enabled = true
 # Memories injected into the system prompt per turn.
 recall_max = 3
+# Whose memories an agent recalls: `global` (every agent shares them, they
+# are facts about you) or `agent` (each agent only recalls, refreshes and
+# forgets what was stored during its own turns). Every memory is tagged
+# with the agent that stored it either way, so this can be changed later.
+scope = global
 
 [predicates]
 # predicate = inverse. The LLM may only use these predicates when it stores

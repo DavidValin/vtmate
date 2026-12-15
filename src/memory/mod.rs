@@ -34,6 +34,7 @@ use std::time::SystemTime;
 // ------------------------------------------------------------------
 
 pub mod extraction;
+pub mod journal;
 
 pub static TX_UI: OnceLock<Sender<String>> = OnceLock::new();
 
@@ -50,13 +51,43 @@ pub struct Predicate {
   pub inverse: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct KnowledgeUnit {
   pub subject: String,
   pub predicate: Predicate,
   pub object: String,
   pub location: Option<String>,
   pub timestamp: SystemTime,
+  /// Name of the agent whose turn stored it (empty for the CLI or units
+  /// written before agents were tracked). `[memory] scope = agent` restricts
+  /// recall to the current agent's units; `global` ignores it.
+  pub agent: String,
+}
+
+/// On-disk layout of units written before `agent` existed; still readable.
+#[derive(Deserialize)]
+struct LegacyUnit {
+  subject: String,
+  predicate: Predicate,
+  object: String,
+  location: Option<String>,
+  timestamp: SystemTime,
+}
+
+fn decode_unit(bytes: &[u8]) -> Option<KnowledgeUnit> {
+  if let Ok(unit) = bincode::deserialize::<KnowledgeUnit>(bytes) {
+    return Some(unit);
+  }
+  bincode::deserialize::<LegacyUnit>(bytes)
+    .ok()
+    .map(|l| KnowledgeUnit {
+      subject: l.subject,
+      predicate: l.predicate,
+      object: l.object,
+      location: l.location,
+      timestamp: l.timestamp,
+      agent: String::new(),
+    })
 }
 
 impl KnowledgeUnit {
@@ -79,13 +110,14 @@ pub struct Recalled {
 }
 
 /// Outcome of `Memory::store`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Stored {
   /// A new unit was written under this id.
   New(u64),
   /// The same subject / predicate / object (case-insensitive) already existed:
-  /// its timestamp, and its location when one was given, were refreshed instead.
-  Refreshed(u64),
+  /// its timestamp, and its location when one was given, were refreshed
+  /// instead. `before` is the unit as it was, so the refresh can be undone.
+  Refreshed { id: u64, before: KnowledgeUnit },
 }
 
 pub struct Memory {
@@ -97,6 +129,7 @@ pub struct Memory {
   idx_predicate: sled::Tree,
   idx_object: sled::Tree,
   idx_location: sled::Tree,
+  idx_agent: sled::Tree,
   meta: sled::Tree,
   next_id: u64,
   dim: Option<usize>,
@@ -118,6 +151,7 @@ impl Memory {
     let idx_predicate = db.open_tree("idx_predicate")?;
     let idx_object = db.open_tree("idx_object")?;
     let idx_location = db.open_tree("idx_location")?;
+    let idx_agent = db.open_tree("idx_agent")?;
     let meta = db.open_tree("meta")?;
     let next_id = meta.get(META_NEXT_ID)?.map(|v| be_u64(&v)).unwrap_or(0);
     let dim = meta.get(META_DIM)?.map(|v| be_u64(&v) as usize);
@@ -131,6 +165,7 @@ impl Memory {
       idx_predicate,
       idx_object,
       idx_location,
+      idx_agent,
       meta,
       next_id,
       dim,
@@ -155,8 +190,20 @@ impl Memory {
   }
 
   /// Persist a unit with its embedding, or refresh the existing unit that states
-  /// the same fact (see `Stored`).
+  /// the same fact, whichever agent stored it (see `Stored`).
   pub fn store(&mut self, unit: KnowledgeUnit, embedding: Vec<f32>) -> anyhow::Result<Stored> {
+    self.store_with(unit, embedding, false)
+  }
+
+  /// `store`, with the duplicate check limited to the same agent's units when
+  /// `per_agent` is set (`[memory] scope = agent`: each agent keeps its own
+  /// copy of a fact).
+  pub fn store_with(
+    &mut self,
+    unit: KnowledgeUnit,
+    embedding: Vec<f32>,
+    per_agent: bool,
+  ) -> anyhow::Result<Stored> {
     anyhow::ensure!(!embedding.is_empty(), "empty embedding");
 
     // Same fact already stored? (`find` also matches a predicate's inverse, so
@@ -164,8 +211,12 @@ impl Memory {
     let same_fact = self
       .find(&unit.subject, Some(&unit.predicate.name), Some(&unit.object))
       .into_iter()
-      .find(|(_, u)| normalize(&u.predicate.name) == normalize(&unit.predicate.name));
+      .find(|(_, u)| {
+        normalize(&u.predicate.name) == normalize(&unit.predicate.name)
+          && (!per_agent || normalize(&u.agent) == normalize(&unit.agent))
+      });
     if let Some((id, mut existing)) = same_fact {
+      let before = existing.clone();
       existing.timestamp = unit.timestamp;
       if let Some(loc) = unit.location.as_deref().filter(|l| !l.trim().is_empty()) {
         if existing.location.as_deref() != Some(loc) {
@@ -178,7 +229,7 @@ impl Memory {
       }
       self.units.insert(id_key(id), bincode::serialize(&existing)?)?;
       self.db.flush()?;
-      return Ok(Stored::Refreshed(id));
+      return Ok(Stored::Refreshed { id, before });
     }
 
     match self.dim {
@@ -219,6 +270,9 @@ impl Memory {
     if let Some(loc) = unit.location.as_deref().filter(|l| !l.trim().is_empty()) {
       self.idx_location.insert(index_key(loc, id), Vec::new())?;
     }
+    if !unit.agent.trim().is_empty() {
+      self.idx_agent.insert(index_key(&unit.agent, id), Vec::new())?;
+    }
     self.next_id = id + 1;
     self
       .meta
@@ -242,6 +296,23 @@ impl Memory {
       ));
     }
     Ok(Stored::New(id))
+  }
+
+  /// Put a unit back as it was (undo of a refresh): same id and embedding,
+  /// the unit's fields and location index from `unit`.
+  pub fn restore(&mut self, id: u64, unit: KnowledgeUnit) -> anyhow::Result<()> {
+    let Some(current) = self.unit(id) else {
+      anyhow::bail!("memory {id} no longer exists");
+    };
+    if let Some(loc) = current.location.as_deref().filter(|l| !l.trim().is_empty()) {
+      self.idx_location.remove(index_key(loc, id))?;
+    }
+    if let Some(loc) = unit.location.as_deref().filter(|l| !l.trim().is_empty()) {
+      self.idx_location.insert(index_key(loc, id), Vec::new())?;
+    }
+    self.units.insert(id_key(id), bincode::serialize(&unit)?)?;
+    self.db.flush()?;
+    Ok(())
   }
 
   /// Units about `subject`, optionally narrowed by predicate and object, all
@@ -287,6 +358,9 @@ impl Memory {
       if let Some(loc) = unit.location.as_deref().filter(|l| !l.trim().is_empty()) {
         self.idx_location.remove(index_key(loc, id))?;
       }
+      if !unit.agent.trim().is_empty() {
+        self.idx_agent.remove(index_key(&unit.agent, id))?;
+      }
       removed.push(unit);
     }
     if !removed.is_empty() {
@@ -302,7 +376,7 @@ impl Memory {
       .units
       .iter()
       .filter_map(|item| item.ok())
-      .filter_map(|(_, v)| bincode::deserialize(&v).ok())
+      .filter_map(|(_, v)| decode_unit(&v))
       .collect()
   }
 
@@ -321,6 +395,11 @@ impl Memory {
 
   pub fn get_by_location(&self, location: &str) -> Vec<KnowledgeUnit> {
     self.units_for(Self::ids_with_value(&self.idx_location, location))
+  }
+
+  /// Units stored during this agent's turns (case-insensitive).
+  pub fn get_by_agent(&self, agent: &str) -> Vec<KnowledgeUnit> {
+    self.units_for(Self::ids_with_value(&self.idx_agent, agent))
   }
 
   /// The `k` nearest units to `embedding`, closest first, with distances.
@@ -359,8 +438,20 @@ impl Memory {
 
   /// Up to `max` units relevant to `embedding`: nearest neighbours under
   /// `RECALL_MAX_DISTANCE` and within `RECALL_RELATIVE_MARGIN` of the best hit.
-  pub fn recall(&self, embedding: &[f32], max: usize) -> Vec<Recalled> {
-    let hits = self.search(embedding, (max * 3).max(10));
+  /// With `agent`, only that agent's units count (a wider neighbourhood is
+  /// searched, since the filter runs after the nearest-neighbour step).
+  pub fn recall(&self, embedding: &[f32], max: usize, agent: Option<&str>) -> Vec<Recalled> {
+    let k = if agent.is_some() {
+      (max * 8).max(24)
+    } else {
+      (max * 3).max(10)
+    };
+    let wanted = agent.map(normalize);
+    let hits: Vec<Recalled> = self
+      .search(embedding, k)
+      .into_iter()
+      .filter(|h| wanted.as_ref().map_or(true, |a| normalize(&h.unit.agent) == *a))
+      .collect();
     let Some(best) = hits.first().map(|h| h.distance) else {
       return vec![];
     };
@@ -497,7 +588,7 @@ impl Memory {
       .get(id_key(id))
       .ok()
       .flatten()
-      .and_then(|v| bincode::deserialize(&v).ok())
+      .and_then(|v| decode_unit(&v))
   }
 
   fn units_for(&self, ids: Vec<u64>) -> Vec<KnowledgeUnit> {
@@ -717,46 +808,74 @@ fn cosine_distance(a: &[f32], b: &[f32]) -> f32 {
 /// Errors when the embedding model or the store is unavailable.
 pub fn remember_unit(unit: KnowledgeUnit) -> anyhow::Result<Stored> {
   let embedding = crate::embedding::embed_passage(&unit.embedding_text())?;
-  with_memory(|m| m.store(unit, embedding))
+  let per_agent = settings().scope == crate::config::MemoryScope::Agent;
+  let stored = with_memory(|m| m.store_with(unit, embedding, per_agent))?;
+  journal::record(match &stored {
+    Stored::New(id) => journal::Change::Added(*id),
+    Stored::Refreshed { id, before } => journal::Change::Refreshed {
+      id: *id,
+      before: before.clone(),
+    },
+  });
+  Ok(stored)
+}
+
+/// The agent whose units the current turn may see: the turn's agent under
+/// `[memory] scope = agent`, nobody in particular (everything) under `global`.
+fn scope_agent() -> Option<String> {
+  if settings().scope == crate::config::MemoryScope::Agent {
+    journal::current_agent()
+  } else {
+    None
+  }
 }
 
 /// Delete the units about `subject`, optionally narrowed by predicate and
-/// object. Returns what was removed.
+/// object, within the current scope. Returns what was removed.
 pub fn forget_units(
   subject: &str,
   predicate: Option<&str>,
   object: Option<&str>,
 ) -> anyhow::Result<Vec<KnowledgeUnit>> {
-  with_memory(|m| {
+  let agent = scope_agent().map(|a| normalize(&a));
+  let removed = with_memory(|m| {
     let ids: Vec<u64> = m
       .find(subject, predicate, object)
       .into_iter()
+      .filter(|(_, u)| agent.as_ref().map_or(true, |a| normalize(&u.agent) == *a))
       .map(|(id, _)| id)
       .collect();
     m.remove_many(&ids)
-  })
+  })?;
+  if !removed.is_empty() {
+    journal::record(journal::Change::Forgot(removed.clone()));
+  }
+  Ok(removed)
 }
 
-/// Up to `max` memories relevant to `query`. Cheap when nothing is stored:
-/// the embedding model is only consulted once there is something to search.
-pub fn recall_text(query: &str, max: usize) -> anyhow::Result<Vec<Recalled>> {
+/// Up to `max` memories relevant to `query`, for `agent`'s turn: only that
+/// agent's units under `[memory] scope = agent`, everything under `global`.
+/// Cheap when nothing is stored: the embedding model is only consulted once
+/// there is something to search.
+pub fn recall_text(query: &str, max: usize, agent: &str) -> anyhow::Result<Vec<Recalled>> {
   if max == 0 || query.trim().is_empty() || !with_memory(|m| Ok(!m.is_empty()))? {
     return Ok(vec![]);
   }
   let embedding = crate::embedding::embed_query(query)?;
-  with_memory(|m| Ok(m.recall(&embedding, max)))
+  let filter = (settings().scope == crate::config::MemoryScope::Agent).then_some(agent);
+  with_memory(|m| Ok(m.recall(&embedding, max, filter)))
 }
 
 /// Appends up to `[memory] recall_max` memories relevant to `user_text` to the
-/// system prompt as a short "What you remember" section. Returns the prompt
-/// unchanged when memory is disabled, nothing relevant is stored, or memory is
-/// unavailable (the failure is logged).
-pub fn augment_system_prompt(system_prompt: String, user_text: &str) -> String {
+/// system prompt as a short "What you remember" section, for `agent`'s turn.
+/// Returns the prompt unchanged when memory is disabled, nothing relevant is
+/// stored, or memory is unavailable (the failure is logged).
+pub fn augment_system_prompt(system_prompt: String, user_text: &str, agent: &str) -> String {
   let cfg = settings();
   if !cfg.enabled {
     return system_prompt;
   }
-  let recalled = match recall_text(user_text, cfg.recall_max) {
+  let recalled = match recall_text(user_text, cfg.recall_max, agent) {
     Ok(r) => r,
     Err(e) => {
       crate::log::log("warning", &format!("memory: recall failed: {e:#}"));
@@ -865,6 +984,7 @@ mod tests {
       object: object.into(),
       location: location.map(Into::into),
       timestamp: SystemTime::now(),
+      agent: "tester".into(),
     }
   }
 
@@ -894,11 +1014,32 @@ mod tests {
       assert!(m.get_by_subject("nobody").is_empty());
 
       // Semantic recall: the orthogonal unit is filtered out by distance.
-      let recalled = m.recall(&normalized([1.0, 0.0, 0.0]), 3);
+      let recalled = m.recall(&normalized([1.0, 0.0, 0.0]), 3, None);
       assert_eq!(recalled.len(), 2);
       assert_eq!(recalled[0].unit.object, "hello");
       assert_eq!(recalled[1].unit.object, "a trip");
       assert!(recalled[0].distance < 1e-5);
+
+      // Agent tagging: indexed, and recall can be limited to one agent.
+      assert_eq!(m.get_by_agent("TESTER").len(), 3);
+      assert!(m.get_by_agent("other").is_empty());
+      let mut from_other = unit("Eve", "said", "hi", None);
+      from_other.agent = "other".into();
+      m.store(from_other, normalized([0.95, 0.05, 0.0])).unwrap();
+      assert_eq!(m.recall(&normalized([1.0, 0.0, 0.0]), 5, Some("other")).len(), 1);
+      assert_eq!(m.recall(&normalized([1.0, 0.0, 0.0]), 5, Some("tester")).len(), 2);
+      assert_eq!(m.recall(&normalized([1.0, 0.0, 0.0]), 5, None).len(), 3);
+      // Per-agent duplicate check: the same fact from another agent is a new unit
+      // only when asked for; globally it refreshes the existing one.
+      let mut dup = unit("Eve", "said", "hi", None);
+      dup.agent = "tester".into();
+      assert!(matches!(m.store_with(dup.clone(), normalized([0.95, 0.05, 0.0]), true).unwrap(), Stored::New(_)));
+      assert!(matches!(m.store_with(dup, normalized([0.95, 0.05, 0.0]), false).unwrap(), Stored::Refreshed { .. }));
+      let eve_ids: Vec<u64> = m.find("eve", None, None).into_iter().map(|(id, _)| id).collect();
+      assert_eq!(eve_ids.len(), 2);
+      m.remove_many(&eve_ids).unwrap();
+      assert!(m.get_by_agent("other").is_empty());
+      assert_eq!(m.len(), 3);
 
       // Wrong dimension never reaches the graph.
       assert!(m.search(&[1.0, 0.0], 3).is_empty());
@@ -943,7 +1084,20 @@ mod tests {
       again.timestamp = SystemTime::now() + std::time::Duration::from_secs(60);
       let later = again.timestamp;
       let second = m.store(again, normalized([1.0, 0.0, 0.0])).unwrap();
-      assert_eq!(second, Stored::Refreshed(0));
+      let before = match second {
+        Stored::Refreshed { id: 0, before } => before,
+        other => panic!("expected a refresh, got {other:?}"),
+      };
+      assert_eq!(before.location, None, "snapshot is the unit before the refresh");
+
+      // Undo of a refresh: the old fields and location index come back.
+      m.restore(0, before).unwrap();
+      assert_eq!(m.all()[0].location, None);
+      assert!(m.get_by_location("spain").is_empty());
+      let mut redo = unit("David", "lives in", "Madrid", Some("Spain"));
+      redo.timestamp = later;
+      let second = m.store(redo, normalized([1.0, 0.0, 0.0])).unwrap();
+      assert!(matches!(second, Stored::Refreshed { id: 0, .. }));
       assert_eq!(m.len(), 1);
       let kept = &m.all()[0];
       assert_eq!(kept.subject, "David", "original spelling is kept");

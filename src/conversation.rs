@@ -590,7 +590,8 @@ pub fn conversation_thread(
         let system_prompt = if in_debate {
           system_prompt
         } else {
-          crate::memory::augment_system_prompt(system_prompt, &user_text)
+          let agent = state.agent_name.lock().unwrap().clone();
+          crate::memory::augment_system_prompt(system_prompt, &user_text, &agent)
         };
         let hist = conversation_history.lock().unwrap();
         let mut messages = Vec::new();
@@ -1104,9 +1105,20 @@ fn handle_undo(
     drop(h);
   }
 
+  // Memories made for a turn whose user message is gone go with it.
+  let history_len = conversation_history.lock().unwrap().len();
+  let reverted = crate::memory::journal::undo_from(history_len);
+
   // Clear and re-render history
   let _ = tx_ui.send("redraw_full_history|".to_string());
   let _ = tx_ui.send("line|\n\x1b[32m↻ Last message reverted \x1b[0m\n".to_string());
+  if reverted > 0 {
+    let _ = tx_ui.send(format!(
+      "line|\x1b[90m🧠 {} memory change{} reverted\x1b[0m",
+      reverted,
+      if reverted == 1 { "" } else { "s" }
+    ));
+  }
 
   // Persist conversation after undo
   perform_save(&conversation_history, settings);
@@ -1254,7 +1266,7 @@ fn react_loop_inner(
   let system_prompt = if state.debate_enabled.load(Ordering::SeqCst) {
     system_prompt
   } else {
-    crate::memory::augment_system_prompt(system_prompt, &user_msg)
+    crate::memory::augment_system_prompt(system_prompt, &user_msg, &settings.name)
   };
 
   let assistant_name = settings.name.clone();
@@ -1565,6 +1577,13 @@ fn react_loop_inner(
     );
 
     // Execute tool calls; each result goes back as a `tool` message tied to its call id.
+    // Memory changes they make belong to this turn's user message, for Undo.
+    let user_idx = conversation_history
+      .lock()
+      .unwrap()
+      .iter()
+      .rposition(|m| m.role == "user");
+    let _turn_scope = user_idx.map(|idx| crate::memory::journal::begin(idx, &settings.name));
     for call in &calls {
       if interrupt_counter.load(Ordering::SeqCst) != my_interrupt {
         crate::log::log("debug", "Interrupted during tool execution");
@@ -1754,7 +1773,7 @@ fn handle_reply(
   let system_prompt = if state.debate_enabled.load(Ordering::SeqCst) {
     system_prompt
   } else {
-    crate::memory::augment_system_prompt(system_prompt, &user_msg)
+    crate::memory::augment_system_prompt(system_prompt, &user_msg, &settings.name)
   };
   let messages =
     create_full_context_messages(system_prompt, user_msg.clone(), conversation_history);
