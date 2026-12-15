@@ -264,3 +264,27 @@ Esc cancels. Delete asks `y`/`n`. Store changes are decided under the popup
 lock and applied outside it (`Action`), then the list reloads. They are
 deliberate user actions outside any turn, so Undo does not revert them. The
 microphone is gated while the popup is open and restored on close.
+
+## 14. Memory model per agent, and the memory settings screen
+
+`AgentSettings::memory_model` (agents file key `memory_model`, settings popup
+field "Memory model"): when non-empty, `extraction::spawn` runs the pre-check
+and the extraction with that model on the agent's provider; empty means the
+agent's own `model`. Tracked in `AppState::memory_model` so `live_agent_settings`
+keeps it, and written by `save_settings` (which now also writes `tools`, which
+it used to drop).
+
+In the `Ctrl+S` popup, `m` on the agent list opens `Screen::Memory`
+(`settings_ui::MemoryEdit`): the `[memory]` switches and the predicate table,
+edited on a working copy loaded from the settings file (`load_memory_edit`).
+`PredicateForm` adds or edits a predicate: canonical name, inverse, and, when
+the live agent's language has or can have a `[predicates-<lang>]` table, the
+wording and inverse in that language; a rename carries the translations along,
+a delete removes them, an empty table is dropped. Save (`Ctrl+S` or the
+button, `save_memory`) re-parses what it will write, writes the memory
+sections into `~/.vtmate/settings` with `config::save_memory_settings`
+(`replace_memory_sections` keeps every other section and `[system_prompt]`
+body intact) and calls `memory::configure`, which now replaces the settings
+live (`settings()` returns an `Arc`; the per-language predicate embedding
+cache is keyed by a version bumped on each configure). Esc with unsaved
+changes asks first.

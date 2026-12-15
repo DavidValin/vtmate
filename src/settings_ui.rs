@@ -42,6 +42,14 @@ pub enum Screen {
   /// ENTER on an agent row while the list is dirty: that also saves every
   /// pending edit, not only the row picked, so it asks first.
   ConfirmSaveSelect,
+  /// The memory settings screen (`m` on the list): switches and the predicate table.
+  Memory,
+  /// New / edit predicate form, over the memory screen.
+  PredicateForm,
+  /// "Delete <predicate>?"
+  ConfirmDeletePredicate,
+  /// "Throw away the memory settings changes?"
+  ConfirmDiscardMemory,
 }
 
 /// One editable value of an agent, in the order the form shows them. The TTS
@@ -58,6 +66,7 @@ pub enum Field {
   Provider,
   BaseUrl,
   Model,
+  MemoryModel,
   ApiKey,
   WhisperModel,
   Threshold,
@@ -65,7 +74,7 @@ pub enum Field {
   SystemPrompt,
 }
 
-pub const FIELDS: [Field; 14] = [
+pub const FIELDS: [Field; 15] = [
   Field::Name,
   Field::Tts,
   Field::Language,
@@ -79,6 +88,7 @@ pub const FIELDS: [Field; 14] = [
   Field::Provider,
   Field::BaseUrl,
   Field::Model,
+  Field::MemoryModel,
   Field::ApiKey,
   Field::WhisperModel,
   Field::SystemPrompt,
@@ -158,6 +168,9 @@ pub struct SettingsUi {
   /// gated while you type, so a LIVE agent does not answer what you say to
   /// yourself, and put back the way it was on the way out.
   pub was_recording_paused: bool,
+  /// The memory settings screen's working copy (see `MemoryEdit`).
+  #[serde(default)]
+  pub memory: MemoryEdit,
 }
 
 impl SettingsUi {
@@ -212,6 +225,7 @@ pub fn open(state: &AppState) -> Vec<String> {
     notice: None,
     notice_is_error: false,
     was_recording_paused: state.recording_paused.swap(true, Ordering::Relaxed),
+    memory: MemoryEdit::default(),
   };
   vec!["settings_show|".to_string()]
 }
@@ -223,6 +237,7 @@ pub fn handle_key(state: &AppState, k: &KeyEvent) -> Vec<String> {
     return Vec::new();
   }
   let mut commit = false;
+  let mut commit_memory = false;
   let mut messages: Vec<String> = Vec::new();
   let mut restore_mic = None;
   {
@@ -236,6 +251,13 @@ pub fn handle_key(state: &AppState, k: &KeyEvent) -> Vec<String> {
       Screen::ConfirmDelete => confirm_delete_key(&mut ui, k),
       Screen::ConfirmDiscard => confirm_discard_key(&mut ui, k),
       Screen::ConfirmSaveSelect => confirm_save_select_key(&mut ui, k, &mut commit),
+      Screen::Memory => memory_key(&mut ui, k, &mut commit_memory),
+      Screen::PredicateForm => predicate_form_key(&mut ui, k),
+      Screen::ConfirmDeletePredicate => confirm_delete_predicate_key(&mut ui, k),
+      Screen::ConfirmDiscardMemory => confirm_discard_memory_key(&mut ui, k),
+    }
+    if ui.screen == Screen::Memory && !ui.memory.loaded {
+      load_memory_edit(state, &mut ui);
     }
     if !ui.open {
       messages.push("settings_hide|".to_string());
@@ -251,6 +273,9 @@ pub fn handle_key(state: &AppState, k: &KeyEvent) -> Vec<String> {
   }
   if commit {
     messages.extend(save(state));
+  }
+  if commit_memory {
+    messages.extend(save_memory(state));
   }
   messages
 }
@@ -462,6 +487,11 @@ fn list_key(ui: &mut SettingsUi, k: &KeyEvent, commit: &mut bool) {
     KeyCode::Char(_) if k.modifiers.contains(KeyModifiers::CONTROL) => {}
     KeyCode::Char('n') | KeyCode::Char('N') => new_agent(ui),
     KeyCode::Char('e') | KeyCode::Char('E') => edit_agent(ui),
+    KeyCode::Char('m') | KeyCode::Char('M') => {
+      ui.notice = None;
+      ui.memory.loaded = false;
+      ui.screen = Screen::Memory;
+    }
     KeyCode::Char('d') | KeyCode::Char('D') => {
       if ui.cursor < ui.agents.len() {
         if ui.agents.len() == 1 {
@@ -595,6 +625,7 @@ fn form_key(ui: &mut SettingsUi, k: &KeyEvent) {
     field,
     Some(Field::Name)
       | Some(Field::BaseUrl)
+      | Some(Field::MemoryModel)
       | Some(Field::ApiKey)
       | Some(Field::WhisperModel)
       | Some(Field::SystemPrompt)
@@ -881,6 +912,7 @@ impl Field {
       Field::Provider => "LLM provider",
       Field::BaseUrl => "Base url",
       Field::Model => "LLM model",
+      Field::MemoryModel => "Memory model",
       Field::ApiKey => "Api key",
       Field::WhisperModel => "Whisper model",
       Field::Threshold => "Mic threshold",
@@ -901,6 +933,7 @@ impl Field {
       Field::Provider => "←/→ where the answers come from; hosted ones need an api key",
       Field::BaseUrl => "host and port of a local server, empty for a hosted provider's default",
       Field::Model => "model name as the provider spells it, e.g. llama3.2:3b",
+      Field::MemoryModel => "model that extracts memories, on the same provider; empty uses the LLM model",
       Field::ApiKey => "hosted providers only; empty falls back to the provider's env var",
       Field::WhisperModel => "path of the whisper .bin used to transcribe (applies on restart)",
       Field::Threshold => "←/→ how loud you have to be to be heard (LIVE mode)",
@@ -931,6 +964,7 @@ fn field_text(agent: &AgentSettings, field: Field) -> String {
     Field::Name => agent.name.clone(),
     Field::BaseUrl => agent.baseurl.clone(),
     Field::Model => agent.model.clone(),
+    Field::MemoryModel => agent.memory_model.clone(),
     Field::ApiKey => agent.api_key.clone(),
     Field::WhisperModel => agent.whisper_model_path.clone(),
     Field::SystemPrompt => agent.system_prompt.clone(),
@@ -944,6 +978,7 @@ fn set_field_text(ui: &mut SettingsUi, field: Field, value: String) {
     Field::Name => draft.name = value,
     Field::BaseUrl => draft.baseurl = value,
     Field::Model => draft.model = value,
+    Field::MemoryModel => draft.memory_model = value,
     Field::ApiKey => draft.api_key = value,
     Field::WhisperModel => draft.whisper_model_path = value,
     Field::SystemPrompt => draft.system_prompt = value,
@@ -1294,6 +1329,7 @@ fn default_agent() -> AgentSettings {
     baseurl: "http://127.0.0.1:11434".to_string(),
     model: "llama3.2:3b".to_string(),
     api_key: String::new(),
+    memory_model: String::new(),
     system_prompt: "You are a helpful assistant.".to_string(),
     ptt: true,
     whisper_model_path: "~/.whisper-models/ggml-tiny.bin".to_string(),
@@ -1365,9 +1401,13 @@ pub fn draw<W: Write>(out: &mut W, ui: &SettingsUi, buffer: &[String], active_na
   let (title, lines, footer) = match ui.screen {
     Screen::List => list_lines(&ui, inner, rows, active_name),
     Screen::Form => form_lines(&ui, inner, rows),
-    Screen::ConfirmDelete | Screen::ConfirmDiscard | Screen::ConfirmSaveSelect => {
-      confirm_lines(&ui, inner)
-    }
+    Screen::Memory => memory_lines(&ui, inner, rows),
+    Screen::PredicateForm => predicate_form_lines(&ui, inner),
+    Screen::ConfirmDelete
+    | Screen::ConfirmDiscard
+    | Screen::ConfirmSaveSelect
+    | Screen::ConfirmDeletePredicate
+    | Screen::ConfirmDiscardMemory => confirm_lines(&ui, inner),
   };
 
   draw_frame(out, buffer, &title, lines, footer);
@@ -1534,8 +1574,8 @@ fn list_lines(
   let mut footer = vec![
     format!("{}{}{}", DIM, "─".repeat(inner), OFF),
     format!(
-      "{}n{} new agent   {}e{} edit agent   {}ENTER{} select   {}d{} delete agent   {}↑/↓{} move",
-      YELLOW, DIM, YELLOW, DIM, YELLOW, DIM, YELLOW, DIM, FG, DIM
+      "{}n{} new agent   {}e{} edit agent   {}ENTER{} select   {}d{} delete agent   {}m{} memory   {}↑/↓{} move",
+      YELLOW, DIM, YELLOW, DIM, YELLOW, DIM, YELLOW, DIM, YELLOW, DIM, FG, DIM
     ),
     String::new(),
     format!(
@@ -2228,6 +2268,24 @@ fn confirm_lines(ui: &SettingsUi, inner: usize) -> (String, Vec<String>, Vec<Str
         "Every pending edit in the list is saved, not only this row.".to_string(),
       )
     }
+    Screen::ConfirmDeletePredicate => {
+      let name = ui
+        .memory
+        .predicate_at()
+        .and_then(|i| ui.memory.settings.predicates.get(i))
+        .map(|(c, _)| c.clone())
+        .unwrap_or_default();
+      (
+        "Delete predicate".to_string(),
+        format!("Delete the predicate '{}'?", name),
+        "Memories already stored with it keep it; it leaves the list and its translations when you save.".to_string(),
+      )
+    }
+    Screen::ConfirmDiscardMemory => (
+      "Unsaved changes".to_string(),
+      "Throw away the memory settings changes?".to_string(),
+      "The settings file keeps what it has now.".to_string(),
+    ),
     _ => (
       "Unsaved changes".to_string(),
       "Throw away the changes?".to_string(),
@@ -2430,5 +2488,721 @@ mod prompt_wrap_tests {
     // its own behind.
     let text = "aaaaaaaaaa ";
     assert_eq!(rendered_rows_of(text, 10), vec!["aaaaaaaaaa"]);
+  }
+}
+
+// Memory settings screen (`m` on the agent list)
+// ------------------------------------------------------------------
+
+/// Switch rows above the predicate table: enabled, recall max, scope, pre-check.
+const MEMORY_SWITCHES: usize = 4;
+
+/// The memory settings being edited: the `[memory]` switches and the
+/// predicate table (canonical wording plus the live agent's language), on a
+/// working copy that `save_memory` writes to the settings file and applies.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct MemoryEdit {
+  pub settings: crate::config::MemorySettings,
+  /// What the file holds, to know whether anything changed.
+  pub saved: crate::config::MemorySettings,
+  /// Read from the settings file when the screen opens.
+  pub loaded: bool,
+  /// Cursor: the switch rows, then one row per predicate, then Save, Back.
+  pub cursor: usize,
+  /// Language whose wording is shown and edited next to the canonical one:
+  /// the live agent's, as a lower-case base code. Empty or "en": none.
+  pub lang: String,
+  pub form: PredicateForm,
+}
+
+/// The new / edit predicate form.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct PredicateForm {
+  /// Index in the predicate list, or `None` for a new one.
+  pub editing: Option<usize>,
+  pub canonical: String,
+  pub inverse: String,
+  /// Wording in `MemoryEdit::lang` (shown only when there is such a language).
+  pub name: String,
+  pub name_inverse: String,
+  pub field: usize,
+  pub caret: usize,
+}
+
+impl MemoryEdit {
+  fn rows(&self) -> usize {
+    MEMORY_SWITCHES + self.settings.predicates.len()
+  }
+  fn on_save(&self) -> bool {
+    self.cursor == self.rows()
+  }
+  fn on_back(&self) -> bool {
+    self.cursor == self.rows() + 1
+  }
+  fn predicate_at(&self) -> Option<usize> {
+    (self.cursor >= MEMORY_SWITCHES && self.cursor < self.rows()).then(|| self.cursor - MEMORY_SWITCHES)
+  }
+  fn dirty(&self) -> bool {
+    self.settings != self.saved
+  }
+  fn has_lang(&self) -> bool {
+    !self.lang.is_empty() && self.lang != "en"
+  }
+  /// `(name, inverse)` of `canonical` in `lang`, empty when not translated.
+  fn translation(&self, canonical: &str) -> (String, String) {
+    self
+      .settings
+      .translations
+      .get(&self.lang)
+      .and_then(|t| t.iter().find(|(c, _, _)| c == canonical))
+      .map(|(_, n, i)| (n.clone(), i.clone()))
+      .unwrap_or_default()
+  }
+  fn form_fields(&self) -> usize {
+    if self.has_lang() { 4 } else { 2 }
+  }
+}
+
+fn load_memory_edit(state: &AppState, ui: &mut SettingsUi) {
+  let path = state.settings_path.lock().unwrap().clone();
+  match crate::config::load_memory_settings(&path) {
+    Ok(m) => {
+      ui.memory = MemoryEdit {
+        saved: m.clone(),
+        settings: m,
+        loaded: true,
+        cursor: 0,
+        lang: crate::memory::lang_key(&state.language.lock().unwrap()),
+        form: PredicateForm::default(),
+      };
+    }
+    Err(e) => {
+      ui.set_error(format!("cannot read the memory settings: {e}"));
+      ui.screen = Screen::List;
+    }
+  }
+}
+
+fn memory_key(ui: &mut SettingsUi, k: &KeyEvent, commit: &mut bool) {
+  let last = ui.memory.rows() + 1; // switches, predicates, Save, Back
+  match k.code {
+    KeyCode::Esc => back_from_memory(ui),
+    KeyCode::Up => {
+      ui.notice = None;
+      ui.memory.cursor = if ui.memory.cursor == 0 { last } else { ui.memory.cursor - 1 };
+    }
+    KeyCode::Down => {
+      ui.notice = None;
+      ui.memory.cursor = if ui.memory.cursor >= last { 0 } else { ui.memory.cursor + 1 };
+    }
+    KeyCode::Tab => {
+      ui.memory.cursor = if ui.memory.on_save() {
+        last
+      } else if ui.memory.on_back() {
+        0
+      } else {
+        ui.memory.rows()
+      };
+    }
+    KeyCode::Left | KeyCode::Right => {
+      let forward = k.code == KeyCode::Right;
+      if ui.memory.on_save() {
+        if forward {
+          ui.memory.cursor += 1;
+        }
+      } else if ui.memory.on_back() {
+        if !forward {
+          ui.memory.cursor -= 1;
+        }
+      } else if ui.memory.predicate_at().is_none() {
+        step_memory_switch(ui, forward);
+      }
+    }
+    KeyCode::Enter => {
+      if ui.memory.on_save() {
+        *commit = true;
+      } else if ui.memory.on_back() {
+        back_from_memory(ui);
+      } else if ui.memory.predicate_at().is_some() {
+        edit_predicate(ui);
+      } else {
+        step_memory_switch(ui, true);
+      }
+    }
+    KeyCode::Char('s') | KeyCode::Char('S') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+      *commit = true;
+    }
+    KeyCode::Char(_) if k.modifiers.contains(KeyModifiers::CONTROL) => {}
+    KeyCode::Char('n') | KeyCode::Char('N') => {
+      ui.memory.form = PredicateForm::default();
+      ui.notice = None;
+      ui.screen = Screen::PredicateForm;
+    }
+    KeyCode::Char('e') | KeyCode::Char('E') => edit_predicate(ui),
+    KeyCode::Char('d') | KeyCode::Char('D') => {
+      if ui.memory.predicate_at().is_some() {
+        if ui.memory.settings.predicates.len() == 1 {
+          ui.set_error("the last predicate cannot be deleted");
+        } else {
+          ui.screen = Screen::ConfirmDeletePredicate;
+        }
+      }
+    }
+    _ => {}
+  }
+}
+
+fn back_from_memory(ui: &mut SettingsUi) {
+  if ui.memory.dirty() {
+    ui.screen = Screen::ConfirmDiscardMemory;
+  } else {
+    ui.notice = None;
+    ui.screen = Screen::List;
+  }
+}
+
+fn step_memory_switch(ui: &mut SettingsUi, forward: bool) {
+  use crate::config::MemoryScope;
+  let cursor = ui.memory.cursor;
+  let m = &mut ui.memory.settings;
+  match cursor {
+    0 => m.enabled = !m.enabled,
+    1 => {
+      m.recall_max = if forward {
+        (m.recall_max + 1).min(10)
+      } else {
+        m.recall_max.saturating_sub(1)
+      }
+    }
+    2 => {
+      m.scope = match m.scope {
+        MemoryScope::Global => MemoryScope::Agent,
+        MemoryScope::Agent => MemoryScope::Global,
+      }
+    }
+    3 => m.precheck = !m.precheck,
+    _ => {}
+  }
+}
+
+fn edit_predicate(ui: &mut SettingsUi) {
+  let Some(i) = ui.memory.predicate_at() else {
+    return;
+  };
+  let (canonical, inverse) = ui.memory.settings.predicates[i].clone();
+  let (name, name_inverse) = ui.memory.translation(&canonical);
+  ui.memory.form = PredicateForm {
+    editing: Some(i),
+    caret: canonical.chars().count(),
+    canonical,
+    inverse,
+    name,
+    name_inverse,
+    field: 0,
+  };
+  ui.notice = None;
+  ui.screen = Screen::PredicateForm;
+}
+
+fn predicate_form_key(ui: &mut SettingsUi, k: &KeyEvent) {
+  match k.code {
+    KeyCode::Esc => {
+      ui.screen = Screen::Memory;
+      return;
+    }
+    KeyCode::Enter => {
+      apply_predicate_form(ui);
+      return;
+    }
+    _ => {}
+  }
+  let fields = ui.memory.form_fields();
+  let f = &mut ui.memory.form;
+  match k.code {
+    KeyCode::Up | KeyCode::BackTab => {
+      f.field = (f.field + fields - 1) % fields;
+      f.caret = predicate_field(f, f.field).chars().count();
+    }
+    KeyCode::Down | KeyCode::Tab => {
+      f.field = (f.field + 1) % fields;
+      f.caret = predicate_field(f, f.field).chars().count();
+    }
+    KeyCode::Left => f.caret = f.caret.saturating_sub(1),
+    KeyCode::Right => {
+      let len = predicate_field(f, f.field).chars().count();
+      f.caret = (f.caret + 1).min(len);
+    }
+    KeyCode::Home => f.caret = 0,
+    KeyCode::End => f.caret = predicate_field(f, f.field).chars().count(),
+    KeyCode::Backspace => {
+      if f.caret > 0 {
+        let caret = f.caret - 1;
+        let field = f.field;
+        let text = predicate_field_mut(f, field);
+        let mut chars: Vec<char> = text.chars().collect();
+        chars.remove(caret);
+        *text = chars.into_iter().collect();
+        f.caret = caret;
+      }
+    }
+    KeyCode::Delete => {
+      let caret = f.caret;
+      let field = f.field;
+      let text = predicate_field_mut(f, field);
+      let mut chars: Vec<char> = text.chars().collect();
+      if caret < chars.len() {
+        chars.remove(caret);
+        *text = chars.into_iter().collect();
+      }
+    }
+    KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
+      let caret = f.caret;
+      let field = f.field;
+      let text = predicate_field_mut(f, field);
+      let mut chars: Vec<char> = text.chars().collect();
+      chars.insert(caret.min(chars.len()), c);
+      *text = chars.into_iter().collect();
+      f.caret = caret + 1;
+    }
+    _ => {}
+  }
+}
+
+fn predicate_field(f: &PredicateForm, field: usize) -> &str {
+  match field {
+    0 => &f.canonical,
+    1 => &f.inverse,
+    2 => &f.name,
+    _ => &f.name_inverse,
+  }
+}
+
+fn predicate_field_mut(f: &mut PredicateForm, field: usize) -> &mut String {
+  match field {
+    0 => &mut f.canonical,
+    1 => &mut f.inverse,
+    2 => &mut f.name,
+    _ => &mut f.name_inverse,
+  }
+}
+
+/// Lower-case and single-spaced, the shape the parser gives predicate names.
+fn tidy_predicate(text: &str) -> String {
+  text
+    .to_lowercase()
+    .split_whitespace()
+    .collect::<Vec<_>>()
+    .join(" ")
+}
+
+/// ENTER on the predicate form: into the working copy (not the file).
+fn apply_predicate_form(ui: &mut SettingsUi) {
+  let f = ui.memory.form.clone();
+  let canonical = tidy_predicate(&f.canonical);
+  if canonical.is_empty() {
+    ui.set_error("the predicate needs a name");
+    return;
+  }
+  let duplicate = ui
+    .memory
+    .settings
+    .predicates
+    .iter()
+    .enumerate()
+    .any(|(i, (c, _))| *c == canonical && Some(i) != f.editing);
+  if duplicate {
+    ui.set_error(format!("'{}' is already in the list", canonical));
+    return;
+  }
+  let inverse = tidy_predicate(&f.inverse);
+  let name = tidy_predicate(&f.name);
+  let name_inverse = tidy_predicate(&f.name_inverse);
+  let has_lang = ui.memory.has_lang();
+  let lang = ui.memory.lang.clone();
+
+  let m = &mut ui.memory.settings;
+  let old_canonical = f.editing.map(|i| m.predicates[i].0.clone());
+  let index = match f.editing {
+    Some(i) => {
+      m.predicates[i] = (canonical.clone(), inverse);
+      i
+    }
+    None => {
+      m.predicates.push((canonical.clone(), inverse));
+      m.predicates.len() - 1
+    }
+  };
+  // a renamed predicate keeps its wording in every language
+  if let Some(old) = old_canonical.filter(|old| *old != canonical) {
+    for table in m.translations.values_mut() {
+      for row in table.iter_mut() {
+        if row.0 == old {
+          row.0 = canonical.clone();
+        }
+      }
+    }
+  }
+  if has_lang {
+    let table = m.translations.entry(lang.clone()).or_default();
+    table.retain(|(c, _, _)| *c != canonical);
+    if !name.is_empty() {
+      table.push((canonical.clone(), name, name_inverse));
+    }
+    if table.is_empty() {
+      m.translations.remove(&lang);
+    }
+  }
+  ui.memory.cursor = MEMORY_SWITCHES + index;
+  ui.set_info(format!("'{}' {} - not saved yet", canonical, if f.editing.is_some() { "updated" } else { "added" }));
+  ui.screen = Screen::Memory;
+}
+
+fn confirm_delete_predicate_key(ui: &mut SettingsUi, k: &KeyEvent) {
+  match k.code {
+    KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => ui.screen = Screen::Memory,
+    KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+      if let Some(i) = ui.memory.predicate_at() {
+        let (removed, _) = ui.memory.settings.predicates.remove(i);
+        let m = &mut ui.memory.settings;
+        for table in m.translations.values_mut() {
+          table.retain(|(c, _, _)| *c != removed);
+        }
+        m.translations.retain(|_, table| !table.is_empty());
+        ui.set_info(format!("'{}' removed - not saved yet", removed));
+        if ui.memory.cursor >= ui.memory.rows() && ui.memory.cursor > MEMORY_SWITCHES {
+          ui.memory.cursor -= 1;
+        }
+      }
+      ui.screen = Screen::Memory;
+    }
+    _ => {}
+  }
+}
+
+fn confirm_discard_memory_key(ui: &mut SettingsUi, k: &KeyEvent) {
+  match k.code {
+    KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => ui.screen = Screen::Memory,
+    KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+      ui.memory.settings = ui.memory.saved.clone();
+      ui.notice = None;
+      ui.screen = Screen::List;
+    }
+    _ => {}
+  }
+}
+
+/// Write the memory working copy to the settings file and apply it to the
+/// running memory. Anything rejected leaves the screen up with the reason.
+fn save_memory(state: &AppState) -> Vec<String> {
+  let (m, settings_path) = {
+    let ui = state.settings_ui.lock().unwrap();
+    (ui.memory.settings.clone(), state.settings_path.lock().unwrap().clone())
+  };
+  let messages = vec!["settings_update|".to_string()];
+  let mut ui = state.settings_ui.lock().unwrap();
+  if m.predicates.is_empty() {
+    ui.set_error("at least one predicate is needed");
+    return messages;
+  }
+  // what is about to be written must read back as itself
+  if let Err(e) = crate::config::parse_memory_settings(&crate::config::memory_sections_text(&m)) {
+    ui.set_error(e.to_string());
+    return messages;
+  }
+  if let Err(e) = crate::config::save_memory_settings(&settings_path, &m) {
+    ui.set_error(format!("could not write {}: {}", settings_path.display(), e));
+    return messages;
+  }
+  crate::memory::configure(m.clone());
+  ui.memory.saved = m;
+  ui.set_info("memory settings saved and applied");
+  messages
+}
+
+fn memory_lines(ui: &SettingsUi, inner: usize, rows: u16) -> (String, Vec<String>, Vec<String>) {
+  use crate::config::MemoryScope;
+  let me = &ui.memory;
+  let m = &me.settings;
+  let switch = |label: &str, value: &str, focused: bool| {
+    let edge = if focused { FG } else { DIM };
+    format!(
+      "{}{:<14}{} {}◂{} {}{}{} {}▸{}",
+      edge,
+      label,
+      OFF,
+      edge,
+      OFF,
+      if focused { FG } else { OFF },
+      pad(&cut(value, 10), 10, ' '),
+      OFF,
+      edge,
+      OFF
+    )
+  };
+  let mut lines = vec![
+    switch("Enabled", if m.enabled { "ON" } else { "OFF" }, me.cursor == 0),
+    switch("Recall max", &m.recall_max.to_string(), me.cursor == 1),
+    switch(
+      "Scope",
+      match m.scope {
+        MemoryScope::Global => "global",
+        MemoryScope::Agent => "agent",
+      },
+      me.cursor == 2,
+    ),
+    switch("Pre-check", if m.precheck { "ON" } else { "OFF" }, me.cursor == 3),
+    String::new(),
+  ];
+
+  let has_lang = me.has_lang();
+  let cols = if has_lang { 4 } else { 2 };
+  let col_w = inner.saturating_sub(2 + (cols - 1)) / cols;
+  let mut header = format!("  {:<w$} {:<w$}", "PREDICATE", "INVERSE", w = col_w);
+  if has_lang {
+    let lang = me.lang.to_uppercase();
+    header.push_str(&format!(
+      " {:<w$} {:<w$}",
+      cut(&format!("{lang} NAME"), col_w),
+      cut(&format!("{lang} INVERSE"), col_w),
+      w = col_w
+    ));
+  }
+  lines.push(format!("{}{}{}", DIM, cut(&header, inner), OFF));
+
+  // body = rows - 3; above: 6 lines so far; below: scroll hint, blank,
+  // dirty line + blank, and the footer (separator, shortcuts, blank, buttons, notice)
+  let footer_len = 4 + usize::from(ui.notice.is_some());
+  let room = (rows as usize).saturating_sub(3 + lines.len() + 4 + footer_len).max(1);
+  let n = m.predicates.len();
+  let scroll = scroll_for(me.predicate_at().unwrap_or(0), n, room);
+  for (i, (canonical, inverse)) in m.predicates.iter().enumerate() {
+    if i < scroll || i >= scroll + room {
+      continue;
+    }
+    let mut row = format!("{:<w$} {:<w$}", cut(canonical, col_w), cut(inverse, col_w), w = col_w);
+    if has_lang {
+      let (name, name_inverse) = me.translation(canonical);
+      row.push_str(&format!(
+        " {:<w$} {:<w$}",
+        cut(&name, col_w),
+        cut(&name_inverse, col_w),
+        w = col_w
+      ));
+    }
+    if me.cursor == MEMORY_SWITCHES + i {
+      lines.push(format!("{}{}▶ {}{}", BG_ROW, FG, pad(&row, inner.saturating_sub(2), ' '), OFF));
+    } else {
+      lines.push(format!("  {}", row));
+    }
+  }
+  if n > room {
+    lines.push(format!("{}{} more, ↑/↓ to scroll{}", DIM, n - room, OFF));
+  }
+  lines.push(String::new());
+  if me.dirty() {
+    lines.push(format!(
+      "{}Changed. Save writes the settings file and applies it to the running memory.{}",
+      YELLOW, OFF
+    ));
+    lines.push(String::new());
+  }
+
+  let mut footer = vec![
+    format!("{}{}{}", DIM, "─".repeat(inner), OFF),
+    format!(
+      "{}n{} new predicate   {}e{} edit   {}d{} delete   {}←/→{} change a switch   {}Ctrl+S{} save   {}Esc{} back",
+      YELLOW, DIM, YELLOW, DIM, YELLOW, DIM, FG, DIM, YELLOW, DIM, YELLOW, DIM
+    ),
+    String::new(),
+    format!("{}   {}", button("Save", me.on_save()), button("Back", me.on_back())),
+  ];
+  if let Some(notice) = &ui.notice {
+    footer.push(format!(
+      "{}{}{}",
+      if ui.notice_is_error { RED } else { GREEN },
+      cut(notice, inner),
+      OFF
+    ));
+  }
+  ("Memory settings".to_string(), lines, footer)
+}
+
+fn predicate_form_lines(ui: &SettingsUi, inner: usize) -> (String, Vec<String>, Vec<String>) {
+  let f = &ui.memory.form;
+  let label_w = 16;
+  let box_w = inner.saturating_sub(label_w + 1).max(10);
+  let row = |i: usize, label: String, text: &str| {
+    let focused = f.field == i;
+    format!(
+      "{}{:<w$}{} {}",
+      if focused { FG } else { DIM },
+      cut(&label, label_w),
+      OFF,
+      text_box(text, if focused { f.caret } else { 0 }, focused, box_w),
+      w = label_w
+    )
+  };
+  let mut lines = vec![
+    row(0, "Predicate".to_string(), &f.canonical),
+    row(1, "Inverse".to_string(), &f.inverse),
+  ];
+  if ui.memory.has_lang() {
+    let lang = ui.memory.lang.to_uppercase();
+    lines.push(row(2, format!("Name ({lang})"), &f.name));
+    lines.push(row(3, format!("Inverse ({lang})"), &f.name_inverse));
+  }
+  lines.push(String::new());
+  let hint = match f.field {
+    0 => "the canonical (English) wording, what the store writes, e.g. lives in",
+    1 => "the same relation seen from the object, e.g. is home of (may be empty)",
+    2 => "how it reads in the agent's language (empty keeps the English wording)",
+    _ => "the inverse in the agent's language (empty keeps the English one)",
+  };
+  lines.push(format!("{}{}{}", DIM, cut(hint, inner), OFF));
+  let footer = vec![
+    String::new(),
+    format!(
+      "{}↑/↓{} field   {}Enter{} apply   {}Esc{} cancel (nothing is written until Save)",
+      YELLOW, DIM, YELLOW, DIM, YELLOW, DIM
+    ),
+    String::new(),
+  ];
+  (
+    if f.editing.is_some() { "Edit predicate" } else { "New predicate" }.to_string(),
+    lines,
+    footer,
+  )
+}
+
+#[cfg(test)]
+mod memory_screen_tests {
+  use super::*;
+  use crate::config::{MemoryScope, MemorySettings};
+
+  fn press(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+  }
+
+  fn ui_on_memory(lang: &str) -> SettingsUi {
+    let m = MemorySettings::default();
+    SettingsUi {
+      open: true,
+      screen: Screen::Memory,
+      memory: MemoryEdit {
+        saved: m.clone(),
+        settings: m,
+        loaded: true,
+        cursor: 0,
+        lang: lang.to_string(),
+        form: PredicateForm::default(),
+      },
+      ..SettingsUi::default()
+    }
+  }
+
+  #[test]
+  fn switches_toggle_and_step() {
+    let mut ui = ui_on_memory("en");
+    let mut commit = false;
+    memory_key(&mut ui, &press(KeyCode::Right), &mut commit);
+    assert!(!ui.memory.settings.enabled);
+    memory_key(&mut ui, &press(KeyCode::Down), &mut commit);
+    memory_key(&mut ui, &press(KeyCode::Right), &mut commit);
+    assert_eq!(ui.memory.settings.recall_max, 4);
+    memory_key(&mut ui, &press(KeyCode::Down), &mut commit);
+    memory_key(&mut ui, &press(KeyCode::Enter), &mut commit);
+    assert_eq!(ui.memory.settings.scope, MemoryScope::Agent);
+    memory_key(&mut ui, &press(KeyCode::Down), &mut commit);
+    memory_key(&mut ui, &press(KeyCode::Left), &mut commit);
+    assert!(!ui.memory.settings.precheck);
+    assert!(ui.memory.dirty());
+    // Esc with changes asks first; `y` throws them away
+    memory_key(&mut ui, &press(KeyCode::Esc), &mut commit);
+    assert_eq!(ui.screen, Screen::ConfirmDiscardMemory);
+    confirm_discard_memory_key(&mut ui, &press(KeyCode::Char('y')));
+    assert_eq!(ui.screen, Screen::List);
+    assert_eq!(ui.memory.settings, ui.memory.saved);
+  }
+
+  #[test]
+  fn predicates_are_added_edited_and_deleted_with_translations() {
+    let mut ui = ui_on_memory("es");
+    let mut commit = false;
+    let before = ui.memory.settings.predicates.len();
+    // new predicate with a Spanish wording
+    memory_key(&mut ui, &press(KeyCode::Char('n')), &mut commit);
+    assert_eq!(ui.screen, Screen::PredicateForm);
+    for c in "Flies To".chars() {
+      predicate_form_key(&mut ui, &press(KeyCode::Char(c)));
+    }
+    predicate_form_key(&mut ui, &press(KeyCode::Down));
+    for c in "is flown to by".chars() {
+      predicate_form_key(&mut ui, &press(KeyCode::Char(c)));
+    }
+    predicate_form_key(&mut ui, &press(KeyCode::Down));
+    for c in "vuela a".chars() {
+      predicate_form_key(&mut ui, &press(KeyCode::Char(c)));
+    }
+    predicate_form_key(&mut ui, &press(KeyCode::Enter));
+    assert_eq!(ui.screen, Screen::Memory);
+    let m = &ui.memory.settings;
+    assert_eq!(m.predicates.len(), before + 1);
+    assert_eq!(m.predicates.last().unwrap(), &("flies to".to_string(), "is flown to by".to_string()));
+    assert!(m.translations["es"].iter().any(|(c, n, i)| c == "flies to" && n == "vuela a" && i.is_empty()));
+    assert_eq!(ui.memory.cursor, MEMORY_SWITCHES + before, "cursor lands on the new row");
+
+    // a duplicate name is refused
+    memory_key(&mut ui, &press(KeyCode::Char('n')), &mut commit);
+    for c in "LIVES IN".chars() {
+      predicate_form_key(&mut ui, &press(KeyCode::Char(c)));
+    }
+    predicate_form_key(&mut ui, &press(KeyCode::Enter));
+    assert_eq!(ui.screen, Screen::PredicateForm);
+    assert!(ui.notice_is_error);
+    predicate_form_key(&mut ui, &press(KeyCode::Esc));
+
+    // rename keeps the Spanish wording under the new name
+    ui.memory.cursor = MEMORY_SWITCHES + before;
+    memory_key(&mut ui, &press(KeyCode::Char('e')), &mut commit);
+    assert_eq!(ui.memory.form.name, "vuela a");
+    predicate_form_key(&mut ui, &press(KeyCode::End));
+    for c in " fast".chars() {
+      predicate_form_key(&mut ui, &press(KeyCode::Char(c)));
+    }
+    predicate_form_key(&mut ui, &press(KeyCode::Enter));
+    let m = &ui.memory.settings;
+    assert_eq!(m.predicates.last().unwrap().0, "flies to fast");
+    assert!(m.translations["es"].iter().any(|(c, n, _)| c == "flies to fast" && n == "vuela a"));
+    assert!(!m.translations["es"].iter().any(|(c, _, _)| c == "flies to"));
+
+    // delete removes it and its translation
+    memory_key(&mut ui, &press(KeyCode::Char('d')), &mut commit);
+    assert_eq!(ui.screen, Screen::ConfirmDeletePredicate);
+    confirm_delete_predicate_key(&mut ui, &press(KeyCode::Enter));
+    let m = &ui.memory.settings;
+    assert_eq!(m.predicates.len(), before);
+    assert!(!m.translations["es"].iter().any(|(c, _, _)| c == "flies to fast"));
+    assert!(ui.memory.cursor < ui.memory.rows());
+
+    // Ctrl+S asks for a save
+    memory_key(
+      &mut ui,
+      &KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+      &mut commit,
+    );
+    assert!(commit);
+  }
+
+  #[test]
+  fn english_screen_has_no_translation_columns() {
+    let ui = ui_on_memory("en");
+    assert_eq!(ui.memory.form_fields(), 2);
+    let (title, lines, _) = memory_lines(&ui, 100, 40);
+    assert_eq!(title, "Memory settings");
+    assert!(lines.iter().any(|l| l.contains("PREDICATE") && !l.contains("NAME")));
+    let es = ui_on_memory("es");
+    let (_, lines, _) = memory_lines(&es, 100, 40);
+    assert!(lines.iter().any(|l| l.contains("ES NAME")));
+    assert!(lines.iter().any(|l| l.contains("creyó")), "first predicate row shows its Spanish wording");
   }
 }

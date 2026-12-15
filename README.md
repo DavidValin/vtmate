@@ -600,6 +600,18 @@ said = dijo | fue dicho por
 
 An agent whose `language` is `es` then stores facts with the Spanish names, sees them in its tool's list of allowed predicates, and gets its recalled memories worded in Spanish ("David vive en Madrid"), while the memory itself stays shared with every other agent because the stored predicate is the canonical one. A table can be partial: predicates it does not list keep their English wording. Spanish ships by default; add a table for any other language the same way. An agent whose language has no table uses the English names, with one warning in the log. The language code is the agent's `language` setting reduced to its base (`es-ES` counts as `es`).
 
+**A separate model for memory.** Extraction is a harder job than chatting, and a small conversational model often compresses facts badly. Each agent can name a `memory_model` in its `[agent]` section (or in the "Memory model" field of the `Control+S` form): a model on the same provider that runs the memory extraction and the pre-check instead of the agent's own model. Leave it empty and the agent's `model` is used.
+
+```ini
+[agent]
+name = main agent
+provider = ollama
+model = llama3.2:3b
+memory_model = llama3.1:8b
+```
+
+**Editing the memory settings in the popup.** In the `Control+S` popup, press `m` on the agent list to open the memory settings: the four switches (enabled, recall max, scope, pre-check) change with `←`/`→`, and below them the predicate table lists every predicate with its inverse and, when the running agent speaks a language that has a `[predicates-<lang>]` table, its wording in that language. `n` adds a predicate, `e` edits the selected one (its canonical name, inverse, and the translations), `d` deletes it, `Ctrl+S` or the Save button writes the sections to `~/.vtmate/settings` and applies them to the running memory at once; `Esc` goes back, asking first if there are unsaved changes.
+
 **Pre-check.** Small models are poor at holding back: given tools, they turn "do you know the Canary Islands?" into a memory. With `precheck = true` (the default) vtmate first asks the model a one-word question with no tools, whether the message states a fact worth remembering, and only runs the extraction on a yes. That is one extra short call per message; set `precheck = false` to skip it with a model that already shows restraint. Independently of this, a stored fact must still have a subject and object that look like a person, thing or value: questions, requests and whole sentences are refused.
 
 **Scope.** There is one memory store for all your agents, and every memory is tagged with the agent whose turn stored it. `scope` decides what an agent gets to see:

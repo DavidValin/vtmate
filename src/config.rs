@@ -30,6 +30,11 @@ pub struct AgentSettings {
   pub model: String,
   #[serde(default)]
   pub api_key: String,
+  /// Model for the background memory extraction when it should differ from
+  /// `model` (same provider, baseurl and api key). Empty: the agent's own
+  /// model. A small conversational model is often too weak an extractor.
+  #[serde(default)]
+  pub memory_model: String,
   pub system_prompt: String,
   #[serde(deserialize_with = "bool_from_str_or_bool")]
   pub ptt: bool,
@@ -619,7 +624,7 @@ fn clean_ini_block(block: &str) -> String {
 }
 
 /// `[memory] scope`: whose memories an agent recalls (and may forget).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MemoryScope {
   /// Every agent recalls everything: memories are about the user.
   Global,
@@ -628,7 +633,7 @@ pub enum MemoryScope {
 }
 
 /// `[memory]` and `[predicates]` sections of the settings file.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemorySettings {
   /// Store facts after each reply and recall them before the next one.
   pub enabled: bool,
@@ -827,52 +832,130 @@ fn parse_bool(value: &str) -> Option<bool> {
 /// The `[memory]` and `[predicates]` sections with their defaults, as written
 /// into a fresh settings file (and shown in the repo's `settings` template).
 pub fn default_memory_sections() -> String {
-  let mut out = String::from(
+  memory_sections_text(&MemorySettings::default())
+}
+
+/// `m` as the `[memory]`, `[predicates]` and `[predicates-<lang>]` sections of
+/// a settings file, comments included. What `save_memory_settings` writes.
+pub fn memory_sections_text(m: &MemorySettings) -> String {
+  let mut out = format!(
     "[memory]\n\
      # Long-term memory: facts extracted from each conversation turn, recalled\n\
      # by meaning before the next reply.\n\
-     enabled = true\n\
+     enabled = {}\n\
      # Memories injected into the system prompt per turn.\n\
-     recall_max = 3\n\
+     recall_max = {}\n\
      # Whose memories an agent recalls: `global` (every agent shares them, they\n\
      # are facts about you) or `agent` (each agent only recalls, refreshes and\n\
      # forgets what was stored during its own turns). Every memory is tagged\n\
      # with the agent that stored it either way, so this can be changed later.\n\
-     scope = global\n\
+     scope = {}\n\
      # Before extracting, ask the model a one-word yes/no question: does the\n\
      # message state a fact worth remembering? Questions, requests and small\n\
      # talk then never reach the memory. One extra short call per turn.\n\
-     precheck = true\n\
+     precheck = {}\n\
      \n\
      [predicates]\n\
      # predicate = inverse. The LLM may only use these predicates when it stores\n\
      # a memory (subject, predicate, object); the inverse phrases the same fact\n\
      # from the object's side, and both are searchable with\n\
      # --get-memories-by-predicate. Edit, add or remove lines freely.\n",
+    m.enabled,
+    m.recall_max,
+    match m.scope {
+      MemoryScope::Global => "global",
+      MemoryScope::Agent => "agent",
+    },
+    m.precheck
   );
-  for (predicate, inverse) in crate::memory::DEFAULT_PREDICATES {
+  for (predicate, inverse) in &m.predicates {
     out.push_str(predicate);
     out.push_str(" = ");
     out.push_str(inverse);
     out.push('\n');
   }
-  out.push_str(
-    "\n\
-     [predicates-es]\n\
-     # Spanish wording of the predicates above: canonical = name | inverse. An agent\n\
-     # with language = es stores and recalls with these; predicates missing here\n\
-     # keep their English wording. Add a [predicates-<lang>] table for any other\n\
-     # language the same way.\n",
-  );
-  for (canonical, name, inverse) in crate::memory::DEFAULT_PREDICATES_ES {
-    out.push_str(canonical);
-    out.push_str(" = ");
-    out.push_str(name);
-    out.push_str(" | ");
-    out.push_str(inverse);
-    out.push('\n');
+  for (lang, table) in &m.translations {
+    out.push_str(&format!(
+      "\n\
+       [predicates-{lang}]\n\
+       # Wording of the predicates above in this language: canonical = name | inverse.\n\
+       # An agent with language = {lang} stores and recalls with these; predicates\n\
+       # missing here keep their English wording. Add a [predicates-<lang>] table\n\
+       # for any other language the same way.\n"
+    ));
+    for (canonical, name, inverse) in table {
+      out.push_str(canonical);
+      out.push_str(" = ");
+      out.push_str(name);
+      if !inverse.is_empty() {
+        out.push_str(" | ");
+        out.push_str(inverse);
+      }
+      out.push('\n');
+    }
   }
   out
+}
+
+/// `text` (a settings file) with its `[memory]`, `[predicates]` and
+/// `[predicates-<lang>]` sections replaced by `m`'s. Every other section,
+/// comment and blank line stays where it was; the memory sections are
+/// written at the end. `[system_prompt]` bodies are copied through untouched
+/// (a line of theirs starting with '[' is text, not a header).
+pub fn replace_memory_sections(text: &str, m: &MemorySettings) -> String {
+  let mut out = String::with_capacity(text.len() + 4096);
+  let mut skipping = false;
+  let mut in_prompt_keys = false;
+  let mut prompt_fence: Option<usize> = None;
+  for line in text.split_inclusive('\n') {
+    let t = line.trim();
+    if let Some(len) = prompt_fence {
+      if is_fence(t) && t.len() >= len {
+        prompt_fence = None;
+      }
+      out.push_str(line);
+      continue;
+    }
+    if in_prompt_keys && is_fence(t) {
+      prompt_fence = Some(t.len());
+      in_prompt_keys = false;
+      out.push_str(line);
+      continue;
+    }
+    if t.starts_with('[') && t.ends_with(']') {
+      let header = t.to_ascii_lowercase();
+      skipping = header == "[memory]"
+        || header == "[predicates]"
+        || header.starts_with("[predicates-");
+      in_prompt_keys = header == "[system_prompt]";
+      if skipping {
+        continue;
+      }
+      out.push_str(line);
+      continue;
+    }
+    if !skipping {
+      out.push_str(line);
+    }
+  }
+  // one blank line between what was kept and the memory sections
+  let trimmed_len = out.trim_end_matches(['\n', '\r']).len();
+  out.truncate(trimmed_len);
+  if !out.is_empty() {
+    out.push_str("\n\n");
+  }
+  out.push_str(&memory_sections_text(m));
+  out
+}
+
+/// Write `m` into the settings file at `settings_path`, keeping everything
+/// else in it (see `replace_memory_sections`).
+pub fn save_memory_settings(
+  settings_path: &std::path::Path,
+  m: &MemorySettings,
+) -> std::io::Result<()> {
+  let text = read_to_string(settings_path).unwrap_or_default();
+  write_atomically(settings_path, &replace_memory_sections(&text, m))
 }
 
 /// Parse the `[general]` section of a settings file (defaults when absent).
@@ -2176,6 +2259,9 @@ pub fn save_settings(agents_path: &std::path::Path, agents: &[AgentSettings]) ->
     if !agent.api_key.trim().is_empty() {
       out.push_str(&format!("api_key = {}\n", agent.api_key.trim()));
     }
+    if !agent.memory_model.trim().is_empty() {
+      out.push_str(&format!("memory_model = {}\n", agent.memory_model.trim()));
+    }
     out.push_str(&format!("system_prompt = {}\n", prompt_value));
     out.push_str(&format!(
       "sound_threshold_peak = {}\n",
@@ -2187,6 +2273,10 @@ pub fn save_settings(agents_path: &std::path::Path, agents: &[AgentSettings]) ->
       "whisper_model_path = {}\n",
       agent.whisper_model_path
     ));
+    // was silently dropped on save before: an agent's tools survive the popup now
+    if !agent.tools.is_empty() {
+      out.push_str(&format!("tools = {}\n", agent.tools.join(", ")));
+    }
   }
 
   for (name, body) in &blocks {
@@ -2729,6 +2819,41 @@ mod memory_settings_tests {
     let m = parse_memory_settings(&default_memory_sections()).unwrap();
     assert_eq!(m, MemorySettings::default());
     assert_eq!(m.translations["es"].len(), crate::memory::DEFAULT_PREDICATES.len());
+  }
+
+  #[test]
+  fn sections_text_round_trips_any_settings() {
+    let mut m = MemorySettings::default();
+    m.enabled = false;
+    m.recall_max = 7;
+    m.scope = MemoryScope::Agent;
+    m.precheck = false;
+    m.predicates = vec![("said".into(), "was said by".into()), ("owns".into(), String::new())];
+    m.translations.clear();
+    m.translations.insert(
+      "fr".into(),
+      vec![("said".into(), "a dit".into(), String::new()), ("owns".into(), "possède".into(), "appartient à".into())],
+    );
+    let parsed = parse_memory_settings(&memory_sections_text(&m)).unwrap();
+    assert_eq!(parsed, m);
+  }
+
+  #[test]
+  fn replace_keeps_other_sections_and_prompt_bodies() {
+    let text = "[general]\nselected_agent = x\n\n[memory]\nenabled = false\n\n[predicates]\nsaid = was said by\n\n[predicates-es]\nsaid = dijo\n\n[daemon]\nllm_background_reset = ctrl+q\n\n[system_prompt]\nname = p\n---\n[memory] is a word in this prompt\n---\n";
+    let m = MemorySettings::default();
+    let out = replace_memory_sections(text, &m);
+    assert!(out.starts_with("[general]\nselected_agent = x\n\n[daemon]\nllm_background_reset = ctrl+q\n\n[system_prompt]\nname = p\n---\n[memory] is a word in this prompt\n---\n\n[memory]\n"), "{out}");
+    assert_eq!(out.matches("[predicates]").count(), 1);
+    assert!(!out.contains("said = dijo"), "old table replaced");
+    assert!(out.contains("said = dijo | fue dicho por"), "default table written");
+    let parsed = parse_memory_settings(&out).unwrap();
+    assert_eq!(parsed, m);
+    assert!(split_leading_sections(&out).unknown.is_empty());
+
+    // A file with no memory sections at all just gets them appended.
+    let out = replace_memory_sections("[general]\nselected_agent = x\n", &m);
+    assert!(out.starts_with("[general]\nselected_agent = x\n\n[memory]\n"));
   }
 
   #[test]

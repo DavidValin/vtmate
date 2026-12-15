@@ -48,7 +48,11 @@ pub fn spawn(
     }
     return;
   }
-  let target = crate::llm::LlmTarget::from_settings(settings);
+  let mut target = crate::llm::LlmTarget::from_settings(settings);
+  if !settings.memory_model.trim().is_empty() {
+    // a dedicated extraction model, on the agent's provider
+    target.model = settings.memory_model.trim().to_string();
+  }
   let language = settings.language.clone();
   let agent = settings.name.clone();
   let interrupt_counter = interrupt_counter.clone();
@@ -237,6 +241,14 @@ pub fn messages(history_tail: &[ChatMessage], language: &str) -> Option<Vec<Chat
      would like\"), \"planned\" for decided plans, \"likes\" / \"prefers\" for tastes, \"is\" / \
      \"has\" / \"lives in\" / \"works at\" for plain facts about someone; \"knows\" only when \
      the user says they know someone or something.\n\
+     \n\
+     An event the user mentions (an interview, a meeting, an appointment, a trip, a deadline) \
+     is stored as the event, under \"planned\" or \"has\", with what it is for and when it is \
+     inside the object, and with the timestamp argument set when the user gives a time. Never turn a \
+     future, hoped-for or hypothetical thing into a present fact: an interview for a role \
+     does not mean the user has the role; wanting to visit a place does not mean they live \
+     there. State predicates (\"is\", \"has\", \"lives in\", \"works at\") are only for what is \
+     true of the user right now.\n\
      \n\
      Store only what the LAST message itself says. Facts from the earlier messages were \
      already stored; do not store them again, and never store anything that is not in the \

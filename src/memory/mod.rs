@@ -27,7 +27,7 @@ use hnsw_rs::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
 // API
@@ -906,14 +906,24 @@ pub const DEFAULT_PREDICATES_ES: &[(&str, &str, &str)] = &[
   ("is related to", "está emparentado con", "está emparentado con"),
 ];
 
-/// Install the `[memory]` / `[predicates]` settings for the process. Later
-/// calls are ignored; without a call, `MemorySettings::default()` applies.
+/// Install the `[memory]` / `[predicates]` settings for the process: at startup,
+/// and again whenever the settings popup saves them. Without a call,
+/// `MemorySettings::default()` applies.
 pub fn configure(settings: crate::config::MemorySettings) {
-  let _ = SETTINGS.set(settings);
+  *settings_slot().lock().unwrap_or_else(|p| p.into_inner()) = Arc::new(settings);
+  SETTINGS_VERSION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
-pub fn settings() -> &'static crate::config::MemorySettings {
-  SETTINGS.get_or_init(crate::config::MemorySettings::default)
+/// The current memory settings (cheap: an `Arc` clone).
+pub fn settings() -> Arc<crate::config::MemorySettings> {
+  settings_slot()
+    .lock()
+    .unwrap_or_else(|p| p.into_inner())
+    .clone()
+}
+
+fn settings_slot() -> &'static Mutex<Arc<crate::config::MemorySettings>> {
+  SETTINGS.get_or_init(|| Mutex::new(Arc::new(crate::config::MemorySettings::default())))
 }
 
 /// Canonical predicate names (the `[predicates]` table, English), in settings order.
@@ -1126,7 +1136,11 @@ fn predicate_embeddings(
   localized: &[(String, String, String)],
 ) -> anyhow::Result<Vec<Vec<f32>>> {
   static TABLES: OnceLock<Mutex<std::collections::HashMap<String, Vec<Vec<f32>>>>> = OnceLock::new();
-  let key = lang_key(language);
+  let key = format!(
+    "{}|{}",
+    SETTINGS_VERSION.load(std::sync::atomic::Ordering::SeqCst),
+    lang_key(language)
+  );
   let tables = TABLES.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
   if let Some(t) = tables.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
     return Ok(t.clone());
@@ -1265,7 +1279,9 @@ pub fn augment_system_prompt(
 // ------------------------------------------------------------------
 
 static MEMORY: OnceLock<Mutex<Option<Memory>>> = OnceLock::new();
-static SETTINGS: OnceLock<crate::config::MemorySettings> = OnceLock::new();
+static SETTINGS: OnceLock<Mutex<Arc<crate::config::MemorySettings>>> = OnceLock::new();
+/// Bumped by `configure`; the per-language predicate embedding cache is keyed by it.
+static SETTINGS_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PENDING_NOTICES: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 
 const META_NEXT_ID: &[u8] = b"next_id";
