@@ -107,6 +107,9 @@ depend on the rest of the crate.
 --get-memories-by-location <L>
 --get-memories-by-agent <A>          stored during that agent's turns
 --query-memory <TEXT>                nearest units with their cosine distance
+--export-memories <FILE>             every unit as JSON lines (`-`: stdout)
+--import-memories <FILE>             JSON lines or `subject | predicate | object | location`
+                                     per line (`-`: stdin); -a tags untagged lines
 ```
 
 `--query-memory` prints the 20 nearest units regardless of the recall
@@ -184,3 +187,16 @@ what a turn sees:
 The tag is written in both modes, so the setting can change later without
 losing information. `--get-memories-by-agent` lists one agent's units, and
 every CLI line is prefixed `[agent]`.
+
+## 11. Import / export
+
+`src/memory/io.rs`. `--export-memories` writes `ExportedUnit` JSON lines
+(subject, predicate, inverse, object, location, unix timestamp, agent), oldest
+first. `--import-memories` accepts that format or the shorthand `subject |
+predicate | object | location` (blank and `#` lines ignored) and stores each
+line through `remember_unit`: predicate via `resolve_predicate` (unknown ones
+mapped to the closest configured one and reported), embedding computed,
+duplicates refreshed. `ImportReport` carries stored / refreshed counts, the
+predicate mappings and the skipped lines with reasons; the CLI exits 2 when
+anything was skipped. Imports run outside a turn scope, so they are not part
+of Undo.

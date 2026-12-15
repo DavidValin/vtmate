@@ -608,6 +608,24 @@ vtmate --query-memory "where does David live"  # nearest memories, with their di
 
 Each printed memory reads `[main agent] David lives in Madrid (in Spain, 2026-12-15 10:42)`, prefixed with the agent that stored it and coloured by part on a terminal (plain when piped). Undo (the same key that reverts the last message) also reverts the memories that message produced.
 
+Export and import memories, for backups, moving between machines or seeding facts by hand:
+
+```
+vtmate --export-memories memories.jsonl        # every memory, one JSON object per line (- for stdout)
+vtmate --import-memories memories.jsonl        # load them back (- for stdin)
+vtmate --import-memories facts.txt -a "main agent"
+```
+
+An export line looks like `{"subject":"David","predicate":"lives in","inverse":"is home of","object":"Madrid","location":"Spain","timestamp":1765795320,"agent":"main agent"}`; only `subject`, `predicate` and `object` are required when you write JSON yourself. For hand-written files the shorthand is one fact per line, `subject | predicate | object | location`, with the location optional; blank lines and lines starting with `#` are ignored:
+
+```
+David | lives in | Madrid | Spain
+David | likes | coffee
+Ana | works at | the hospital
+```
+
+Imported facts go through the same path as the model's: the predicate must be one of the configured ones (an unknown one is mapped to the closest, and the summary says so), each fact is embedded for recall, and a fact already stored is refreshed rather than duplicated, so importing the same file twice is harmless. Lines that name no agent are tagged with the agent given with `-a`, or left untagged. The exit code is 2 when any line was skipped, with the line numbers and reasons printed.
+
 Environment overrides: `VTMATE_MEMORY_DIRECTORY` (the store) and `VTMATE_MEMORY_EMBEDDING_DIRECTORY` (the embedding model files).
 
 ###  Model files

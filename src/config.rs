@@ -131,6 +131,14 @@ pub struct Args {
   #[arg(long, value_name="AGENT", action=clap::ArgAction::Set)]
   pub get_memories_by_agent: Option<String>,
 
+  /// Write every memory to a file as JSON lines (`-` for stdout), then exit
+  #[arg(long, value_name="FILE", action=clap::ArgAction::Set)]
+  pub export_memories: Option<String>,
+
+  /// Load memories from a file (JSON lines as exported, or `subject | predicate | object | location` per line; `-` for stdin), then exit. With -a, untagged lines get that agent
+  #[arg(long, value_name="FILE", action=clap::ArgAction::Set)]
+  pub import_memories: Option<String>,
+
   /// Query memory using embeddings and print results
   #[arg(long, value_name="QUERY", action=clap::ArgAction::Set)]
   pub query_memory: Option<String>,

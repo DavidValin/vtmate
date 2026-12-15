@@ -34,6 +34,7 @@ use std::time::SystemTime;
 // ------------------------------------------------------------------
 
 pub mod extraction;
+pub mod io;
 pub mod journal;
 
 pub static TX_UI: OnceLock<Sender<String>> = OnceLock::new();

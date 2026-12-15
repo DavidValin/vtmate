@@ -704,6 +704,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     || args.get_memories_by_object.is_some()
     || args.get_memories_by_location.is_some()
     || args.get_memories_by_agent.is_some()
+    || args.export_memories.is_some()
+    || args.import_memories.is_some()
     || args.query_memory.is_some()
   {
     // Plain line-oriented output: raw mode was switched on above and would
@@ -1205,6 +1207,13 @@ fn run_clone_voice_cli(voice_name: &str, language: &str, wav_file: &str, ref_tex
 fn run_memory_cli(args: &config::Args) -> i32 {
   use crate::memory::with_memory;
 
+  if let Some(path) = &args.export_memories {
+    return export_memories(path);
+  }
+  if let Some(path) = &args.import_memories {
+    return import_memories(path, args.agent.as_deref());
+  }
+
   let lines: anyhow::Result<Vec<String>> = if let Some(query) = &args.query_memory {
     crate::embedding::embed_query(query).and_then(|embedding| {
       with_memory(|m| Ok(m.search(&embedding, 20))).map(|hits| {
@@ -1304,4 +1313,69 @@ fn describe_memory(unit: &crate::memory::KnowledgeUnit) -> String {
   line.push_str(&paint("33", &when)); // yellow
   line.push(')');
   line
+}
+
+/// `--export-memories <file>`: every memory as JSON lines; `-` writes to stdout.
+fn export_memories(path: &str) -> i32 {
+  let text = match crate::memory::io::export_jsonl() {
+    Ok(t) => t,
+    Err(e) => {
+      eprintln!("memory error: {e:#}");
+      return 1;
+    }
+  };
+  let count = text.lines().count();
+  let written = if path == "-" {
+    use std::io::Write;
+    std::io::stdout().write_all(text.as_bytes()).map_err(|e| e.to_string())
+  } else {
+    std::fs::write(path, &text).map_err(|e| format!("writing {path}: {e}"))
+  };
+  match written {
+    Ok(()) => {
+      if path != "-" {
+        eprintln!("Exported {count} memories to {path}");
+      }
+      0
+    }
+    Err(e) => {
+      eprintln!("memory error: {e}");
+      1
+    }
+  }
+}
+
+/// `--import-memories <file>`: JSON lines or `subject | predicate | object | location`
+/// per line; `-` reads stdin. Lines without an agent get `default_agent` (-a).
+fn import_memories(path: &str, default_agent: Option<&str>) -> i32 {
+  let text = if path == "-" {
+    let mut s = String::new();
+    if let Err(e) = std::io::Read::read_to_string(&mut std::io::stdin(), &mut s) {
+      eprintln!("memory error: reading stdin: {e}");
+      return 1;
+    }
+    s
+  } else {
+    match std::fs::read_to_string(path) {
+      Ok(s) => s,
+      Err(e) => {
+        eprintln!("memory error: reading {path}: {e}");
+        return 1;
+      }
+    }
+  };
+  let report = crate::memory::io::import(&text, default_agent);
+  eprintln!(
+    "Imported {} new, refreshed {} existing, skipped {}",
+    report.stored,
+    report.refreshed,
+    report.skipped.len()
+  );
+  for (line, from, to) in &report.mapped {
+    eprintln!("  line {line}: predicate '{from}' is not configured, stored as '{to}'");
+  }
+  for (line, reason) in &report.skipped {
+    eprintln!("  line {line}: skipped: {reason}");
+  }
+  if report.skipped.is_empty() { 0 } else { 2 }
 }
