@@ -1398,10 +1398,17 @@ pub fn draw<W: Write>(out: &mut W, ui: &SettingsUi, buffer: &[String], active_na
   let width = cols.saturating_sub(4).min(120).max(30);
   let inner = width as usize - 4;
 
+  // the memory screens take at most MEMORY_POPUP_HEIGHT_PCT of the height
+  let memory_screen = matches!(
+    ui.screen,
+    Screen::Memory | Screen::PredicateForm | Screen::ConfirmDeletePredicate | Screen::ConfirmDiscardMemory
+  );
+  let pct = if memory_screen { MEMORY_POPUP_HEIGHT_PCT } else { 100 };
+  let rows_for = popup_rows(rows, pct);
   let (title, lines, footer) = match ui.screen {
     Screen::List => list_lines(&ui, inner, rows, active_name),
     Screen::Form => form_lines(&ui, inner, rows),
-    Screen::Memory => memory_lines(&ui, inner, rows),
+    Screen::Memory => memory_lines(&ui, inner, rows_for),
     Screen::PredicateForm => predicate_form_lines(&ui, inner),
     Screen::ConfirmDelete
     | Screen::ConfirmDiscard
@@ -1410,7 +1417,7 @@ pub fn draw<W: Write>(out: &mut W, ui: &SettingsUi, buffer: &[String], active_na
     | Screen::ConfirmDiscardMemory => confirm_lines(&ui, inner),
   };
 
-  draw_frame(out, buffer, &title, lines, footer);
+  draw_frame_pct(out, buffer, &title, lines, footer, pct);
 }
 
 /// Draw a popup frame with `title`, body `lines` and a `footer` that is never
@@ -1423,6 +1430,28 @@ pub(crate) fn draw_frame<W: Write>(
   lines: Vec<String>,
   footer: Vec<String>,
 ) {
+  draw_frame_pct(out, buffer, title, lines, footer, 100);
+}
+
+/// Share of the terminal height the memory popups may take: they list many
+/// rows and would otherwise cover the whole screen.
+pub(crate) const MEMORY_POPUP_HEIGHT_PCT: u16 = 85;
+
+/// Rows a popup drawn with `draw_frame_pct(.., height_pct)` has for its body
+/// lines plus footer, so a screen can size its own scrolling to the frame.
+pub(crate) fn popup_rows(rows: u16, height_pct: u16) -> u16 {
+  (rows as u32 * height_pct as u32 / 100).max(10) as u16
+}
+
+/// `draw_frame` limited to `height_pct` of the terminal height.
+pub(crate) fn draw_frame_pct<W: Write>(
+  out: &mut W,
+  buffer: &[String],
+  title: &str,
+  lines: Vec<String>,
+  footer: Vec<String>,
+  height_pct: u16,
+) {
   let (cols, rows) = terminal::size().unwrap_or((80, 24));
   if cols < 34 || rows < 10 {
     return;
@@ -1431,7 +1460,7 @@ pub(crate) fn draw_frame<W: Write>(
   let inner = width as usize - 4;
   // the bottom bar keeps the last row; the footer (buttons, shortcuts) is
   // never the part that gets cut when the terminal is short
-  let room = (rows.saturating_sub(1) as usize).saturating_sub(2);
+  let room = (popup_rows(rows, height_pct).saturating_sub(1) as usize).saturating_sub(2);
   let footer_len = footer.len().min(room);
   let lines: Vec<String> = lines.into_iter().take(room - footer_len).collect();
   let height = (lines.len() + footer_len + 2) as u16;

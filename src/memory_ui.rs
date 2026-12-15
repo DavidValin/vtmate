@@ -42,19 +42,37 @@ pub enum Field {
   Predicate,
   Object,
   Location,
+  Agent,
+  Date,
 }
 
-pub const FIELDS: [Field; 4] = [Field::Subject, Field::Predicate, Field::Object, Field::Location];
+pub const FIELDS: [Field; 6] = [
+  Field::Subject,
+  Field::Predicate,
+  Field::Object,
+  Field::Location,
+  Field::Agent,
+  Field::Date,
+];
+
+/// How the Date field is written and read: local time, minutes.
+pub const DATE_FORMAT: &str = "%Y-%m-%d %H:%M";
 
 /// The edit form for one memory.
 #[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub struct Edit {
+  /// A memory being created (`id` is then meaningless) rather than edited.
+  pub is_new: bool,
   pub id: u64,
   pub subject: String,
   /// Index into the configured predicates (canonical order).
   pub predicate_idx: usize,
   pub object: String,
   pub location: String,
+  /// Agent the memory is tagged with (empty: none).
+  pub agent: String,
+  /// `DATE_FORMAT` text; empty means now.
+  pub date: String,
   pub field: usize,
   pub caret: usize,
 }
@@ -76,6 +94,8 @@ pub struct MemoryUi {
   pub notice_is_error: bool,
   /// Language the predicates are shown in (the live agent's).
   pub language: String,
+  /// The live agent's name: what a new memory is tagged with by default.
+  pub agent: String,
   pub was_recording_paused: bool,
 }
 
@@ -176,6 +196,7 @@ pub fn open(state: &AppState) -> Vec<String> {
   let mut ui = MemoryUi {
     open: true,
     language: state.language.lock().unwrap().clone(),
+    agent: state.agent_name.lock().unwrap().clone(),
     was_recording_paused: state.recording_paused.swap(true, Ordering::Relaxed),
     ..MemoryUi::default()
   };
@@ -249,12 +270,14 @@ pub fn draw<W: Write>(out: &mut W, ui: &MemoryUi, buffer: &[String]) {
   }
   let width = cols.saturating_sub(4).min(120).max(30);
   let inner = width as usize - 4;
+  let pct = crate::settings_ui::MEMORY_POPUP_HEIGHT_PCT;
+  let rows_for = crate::settings_ui::popup_rows(rows, pct);
   let (title, lines, footer) = match ui.screen {
-    Screen::List => list_lines(ui, inner, rows),
+    Screen::List => list_lines(ui, inner, rows_for),
     Screen::Edit => edit_lines(ui, inner),
     Screen::ConfirmDelete => confirm_lines(ui, inner),
   };
-  crate::settings_ui::draw_frame(out, buffer, &title, lines, footer);
+  crate::settings_ui::draw_frame_pct(out, buffer, &title, lines, footer, pct);
 }
 
 /// One memory as a coloured line: `date  agent  subject predicate object (in
@@ -295,6 +318,7 @@ const PAGE: usize = 10;
 enum Action {
   Delete(u64),
   Save { id: u64, unit: KnowledgeUnit },
+  Create(KnowledgeUnit),
   Reload,
 }
 
@@ -330,11 +354,14 @@ fn list_key(ui: &mut MemoryUi, k: &KeyEvent, action: &mut Option<Action>) {
           .position(|p| p.eq_ignore_ascii_case(&row.unit.predicate.name))
           .unwrap_or(0);
         ui.edit = Edit {
+          is_new: false,
           id: row.id,
           subject: row.unit.subject.clone(),
           predicate_idx,
           object: row.unit.object.clone(),
           location: row.unit.location.clone().unwrap_or_default(),
+          agent: row.unit.agent.clone(),
+          date: format_date(row.unit.timestamp),
           field: 0,
           caret: row.unit.subject.chars().count(),
         };
@@ -342,8 +369,55 @@ fn list_key(ui: &mut MemoryUi, k: &KeyEvent, action: &mut Option<Action>) {
         ui.screen = Screen::Edit;
       }
     }
+    KeyCode::Char('n') | KeyCode::Char('N') => {
+      // a memory typed in by hand: tagged with the live agent, dated now
+      ui.edit = Edit {
+        is_new: true,
+        id: 0,
+        subject: String::new(),
+        predicate_idx: 0,
+        object: String::new(),
+        location: String::new(),
+        agent: ui.agent.clone(),
+        date: format_date(std::time::SystemTime::now()),
+        field: 0,
+        caret: 0,
+      };
+      ui.notice = None;
+      ui.screen = Screen::Edit;
+    }
     _ => {}
   }
+}
+
+/// A timestamp as the Date field shows it (local time).
+pub fn format_date(t: std::time::SystemTime) -> String {
+  chrono::DateTime::<chrono::Local>::from(t)
+    .format(DATE_FORMAT)
+    .to_string()
+}
+
+/// The Date field read back: `YYYY-MM-DD HH:MM`, `YYYY-MM-DD HH:MM:SS` or
+/// `YYYY-MM-DD` (midnight), in local time; empty means now.
+pub fn parse_date(text: &str) -> Result<std::time::SystemTime, String> {
+  use chrono::TimeZone;
+  let text = text.trim();
+  if text.is_empty() {
+    return Ok(std::time::SystemTime::now());
+  }
+  let naive = chrono::NaiveDateTime::parse_from_str(text, DATE_FORMAT)
+    .or_else(|_| chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S"))
+    .or_else(|_| {
+      chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d")
+        .map(|d| d.and_hms_opt(0, 0, 0).expect("midnight exists"))
+    })
+    .map_err(|_| format!("date must look like 2026-12-15 18:00 (or just 2026-12-15), got '{text}'"))?;
+  let local = chrono::Local
+    .from_local_datetime(&naive)
+    .single()
+    .or_else(|| chrono::Local.from_local_datetime(&naive).earliest())
+    .ok_or_else(|| format!("'{text}' is not a valid local time"))?;
+  Ok(local.into())
 }
 
 fn confirm_key(ui: &mut MemoryUi, k: &KeyEvent, action: &mut Option<Action>) {
@@ -380,12 +454,19 @@ fn edit_key(ui: &mut MemoryUi, k: &KeyEvent, action: &mut Option<Action>) {
         ui.set_error("pick a predicate");
         return;
       };
-      let Some(row) = ui.rows.iter().find(|r| r.id == ui.edit.id) else {
+      let timestamp = match parse_date(&ui.edit.date) {
+        Ok(t) => t,
+        Err(e) => {
+          ui.set_error(e);
+          return;
+        }
+      };
+      if !ui.edit.is_new && !ui.rows.iter().any(|r| r.id == ui.edit.id) {
         ui.set_error("that memory is gone; reloading");
         *action = Some(Action::Reload);
         ui.screen = Screen::List;
         return;
-      };
+      }
       let location = ui.edit.location.trim();
       let unit = KnowledgeUnit {
         subject,
@@ -395,12 +476,16 @@ fn edit_key(ui: &mut MemoryUi, k: &KeyEvent, action: &mut Option<Action>) {
         },
         object,
         location: (!location.is_empty()).then(|| location.to_string()),
-        timestamp: row.unit.timestamp,
-        agent: row.unit.agent.clone(),
+        timestamp,
+        agent: ui.edit.agent.trim().to_string(),
       };
-      *action = Some(Action::Save {
-        id: ui.edit.id,
-        unit,
+      *action = Some(if ui.edit.is_new {
+        Action::Create(unit)
+      } else {
+        Action::Save {
+          id: ui.edit.id,
+          unit,
+        }
       });
       ui.screen = Screen::List;
     }
@@ -465,6 +550,8 @@ fn field_text(edit: &Edit) -> &str {
     Field::Subject => &edit.subject,
     Field::Object => &edit.object,
     Field::Location => &edit.location,
+    Field::Agent => &edit.agent,
+    Field::Date => &edit.date,
     Field::Predicate => "",
   }
 }
@@ -474,6 +561,8 @@ fn field_text_mut(edit: &mut Edit) -> &mut String {
     Field::Subject => &mut edit.subject,
     Field::Object => &mut edit.object,
     Field::Location => &mut edit.location,
+    Field::Agent => &mut edit.agent,
+    Field::Date => &mut edit.date,
     // never reached: the predicate is cycled, not typed
     Field::Predicate => &mut edit.location,
   }
@@ -498,6 +587,16 @@ fn apply(state: &AppState, action: Action) {
         m.store(unit, embedding)
       })?;
       Ok(format!("saved: {fact}"))
+    })()
+    .map_err(|e| format!("{e:#}")),
+    Action::Create(unit) => (|| -> anyhow::Result<String> {
+      let embedding = crate::embedding::embed_passage(&unit.embedding_text())?;
+      let fact = format!("{} {} {}", unit.subject, unit.predicate.name, unit.object);
+      // the usual store path: an identical or near-identical fact refreshes
+      Ok(match crate::memory::with_memory(|m| m.store(unit, embedding))? {
+        crate::memory::Stored::New(_) => format!("added: {fact}"),
+        crate::memory::Stored::Refreshed { .. } => format!("already stored, refreshed: {fact}"),
+      })
     })()
     .map_err(|e| format!("{e:#}")),
   };
@@ -558,7 +657,7 @@ fn list_lines(ui: &MemoryUi, inner: usize, rows: u16) -> (String, Vec<String>, V
   }
   let mut footer = vec![
     String::new(),
-    format!("{DIM}↑↓ move   e edit   d delete   Tab filter agent   r reload   Esc close{OFF}"),
+    format!("{DIM}↑↓ move   n new   e edit   d delete   Tab filter agent   r reload   Esc close{OFF}"),
   ];
   if let Some(n) = &ui.notice {
     footer.push(format!("{}{}{OFF}", if ui.notice_is_error { RED } else { GREEN }, cut(n, inner)));
@@ -594,12 +693,24 @@ fn edit_lines(ui: &MemoryUi, inner: usize) -> (String, Vec<String>, Vec<String>)
     if shown != predicate { format!("  {DIM}({predicate}){OFF}") } else { String::new() },
     w = label_w
   );
-  let lines = vec![
+  let mut lines = vec![
     row("Subject", Field::Subject, &ui.edit.subject),
     predicate_line,
     row("Object", Field::Object, &ui.edit.object),
     row("Location", Field::Location, &ui.edit.location),
+    row("Agent", Field::Agent, &ui.edit.agent),
+    row("Date", Field::Date, &ui.edit.date),
+    String::new(),
   ];
+  let hint = match FIELDS[ui.edit.field.min(FIELDS.len() - 1)] {
+    Field::Subject => "who or what the fact is about (the user, a person, a thing)",
+    Field::Predicate => "←/→ pick one of the configured predicates",
+    Field::Object => "the value of the fact, with all its detail",
+    Field::Location => "where it applies, or empty",
+    Field::Agent => "agent the memory is tagged with (matters with scope = agent); may be empty",
+    Field::Date => "local time as 2026-12-15 18:00, or 2026-12-15 for midnight; empty means now",
+  };
+  lines.push(format!("{DIM}{}{OFF}", cut(hint, inner)));
   let mut footer = vec![
     String::new(),
     format!("{DIM}↑↓ / Tab field   ←→ caret or predicate   Enter save   Esc cancel{OFF}"),
@@ -608,7 +719,8 @@ fn edit_lines(ui: &MemoryUi, inner: usize) -> (String, Vec<String>, Vec<String>)
     footer.push(format!("{}{}{OFF}", if ui.notice_is_error { RED } else { GREEN }, cut(n, inner)));
   }
   footer.push(String::new());
-  ("Edit memory".to_string(), lines, footer)
+  let title = if ui.edit.is_new { "New memory" } else { "Edit memory" };
+  (title.to_string(), lines, footer)
 }
 
 fn confirm_lines(ui: &MemoryUi, inner: usize) -> (String, Vec<String>, Vec<String>) {
@@ -712,11 +824,14 @@ mod tests {
     let mut action = None;
     let press = |code: KeyCode| KeyEvent::new(code, KeyModifiers::NONE);
     u.edit = Edit {
+      is_new: false,
       id: 1,
       subject: "Ana".into(),
       predicate_idx: 0,
       object: "tea".into(),
       location: String::new(),
+      agent: "main agent".into(),
+      date: String::new(),
       field: 0,
       caret: 3,
     };
@@ -748,6 +863,65 @@ mod tests {
     assert_eq!(unit.location.as_deref(), Some("Lisbon"));
     assert_eq!(unit.agent, "main agent", "agent and timestamp are kept");
     assert_eq!(u.screen, Screen::List);
+  }
+
+  #[test]
+  fn new_memory_form_is_prefilled_and_creates() {
+    let mut u = ui();
+    u.agent = "main agent".into();
+    let mut action = None;
+    let press = |code: KeyCode| KeyEvent::new(code, KeyModifiers::NONE);
+    list_key(&mut u, &press(KeyCode::Char('n')), &mut action);
+    assert_eq!(u.screen, Screen::Edit);
+    assert!(u.edit.is_new);
+    assert_eq!(u.edit.agent, "main agent");
+    assert_eq!(u.edit.date.len(), "2026-12-15 18:00".len(), "dated now");
+    for c in "Ana".chars() {
+      edit_key(&mut u, &press(KeyCode::Char(c)), &mut action);
+    }
+    edit_key(&mut u, &press(KeyCode::Down), &mut action); // predicate: keep the first
+    edit_key(&mut u, &press(KeyCode::Down), &mut action);
+    for c in "tea".chars() {
+      edit_key(&mut u, &press(KeyCode::Char(c)), &mut action);
+    }
+    // jump to the date and type a specific one
+    edit_key(&mut u, &press(KeyCode::Down), &mut action);
+    edit_key(&mut u, &press(KeyCode::Down), &mut action);
+    edit_key(&mut u, &press(KeyCode::Down), &mut action);
+    assert_eq!(FIELDS[u.edit.field], Field::Date);
+    u.edit.date.clear();
+    u.edit.caret = 0;
+    for c in "2024-02-29 08:30".chars() {
+      edit_key(&mut u, &press(KeyCode::Char(c)), &mut action);
+    }
+    edit_key(&mut u, &press(KeyCode::Enter), &mut action);
+    let Some(Action::Create(unit)) = action else {
+      panic!("expected a create");
+    };
+    assert_eq!(unit.subject, "Ana");
+    assert_eq!(unit.object, "tea");
+    assert_eq!(unit.agent, "main agent");
+    assert_eq!(format_date(unit.timestamp), "2024-02-29 08:30");
+    assert_eq!(u.screen, Screen::List);
+  }
+
+  #[test]
+  fn dates_parse_and_bad_ones_are_refused() {
+    assert_eq!(format_date(parse_date("2026-12-15 18:00").unwrap()), "2026-12-15 18:00");
+    assert_eq!(format_date(parse_date("2026-12-15").unwrap()), "2026-12-15 00:00");
+    assert_eq!(format_date(parse_date("2026-12-15 18:00:30").unwrap()), "2026-12-15 18:00");
+    assert!(parse_date("").is_ok(), "empty means now");
+    for bad in ["yesterday", "15/12/2026", "2026-13-01", "2026-12-15 25:00"] {
+      assert!(parse_date(bad).is_err(), "{bad}");
+    }
+    let mut u = ui();
+    let mut action = None;
+    u.edit = Edit { is_new: true, subject: "Ana".into(), object: "tea".into(), date: "soon".into(), ..Edit::default() };
+    u.screen = Screen::Edit;
+    edit_key(&mut u, &KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut action);
+    assert!(action.is_none());
+    assert!(u.notice_is_error);
+    assert_eq!(u.screen, Screen::Edit);
   }
 
   #[test]

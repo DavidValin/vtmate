@@ -260,10 +260,13 @@ List screen: rows from `Memory::all_with_ids`, oldest first, cursor on the
 newest at open; `colored_row` paints date (yellow), agent (grey), subject
 (green), predicate (blue, worded in the live agent's language), object
 (magenta), location (cyan); an agent filter cycles through the distinct
-agents. Edit screen: subject / object / location text boxes with a caret,
-predicate cycled through the canonical list and shown localized; Enter
-re-embeds and stores the unit (remove + store, same agent and timestamp),
-Esc cancels. Delete asks `y`/`n`. Store changes are decided under the popup
+agents. Edit screen (also reached empty with `n`, for a memory written by hand):
+subject / object / location / agent / date text boxes with a caret
+(`parse_date`: local `YYYY-MM-DD HH:MM`, `HH:MM:SS` or a bare day; empty is
+now), predicate cycled through the canonical list and shown localized; Enter
+re-embeds and stores the unit (edit: remove + store; new: store, so an
+identical fact refreshes), Esc cancels. Both memory popups are drawn at most
+`MEMORY_POPUP_HEIGHT_PCT` (85%) of the terminal height (`draw_frame_pct`). Delete asks `y`/`n`. Store changes are decided under the popup
 lock and applied outside it (`Action`), then the list reloads. They are
 deliberate user actions outside any turn, so Undo does not revert them. The
 microphone is gated while the popup is open and restored on close.
