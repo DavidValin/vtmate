@@ -25,7 +25,7 @@ pub fn spawn(
   interrupt_counter: &Arc<AtomicU64>,
   my_interrupt: u64,
 ) {
-  if !crate::memory::settings().enabled {
+  if !settings.memory {
     return;
   }
   // Extraction is a tool call: providers that cannot carry one (anthropic-api,

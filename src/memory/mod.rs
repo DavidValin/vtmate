@@ -1255,22 +1255,20 @@ pub fn recall_text(query: &str, max: usize, agent: &str) -> anyhow::Result<Vec<R
   with_memory(|m| Ok(m.recall(&embedding, max, filter)))
 }
 
-/// Appends up to `[memory] recall_max` memories relevant to `user_text` to the
-/// system prompt as a short "What you remember" section, for `agent`'s turn,
-/// with predicates worded in the agent's `language`. Returns the prompt
-/// unchanged when memory is disabled, nothing relevant is stored, or memory is
-/// unavailable (the failure is logged).
+/// Appends up to `recall_max` memories (the agent's `memory_recall_max`)
+/// relevant to `user_text` to the system prompt as a short "What you
+/// remember" section, for `agent`'s turn, with predicates worded in the
+/// agent's `language`. Returns the prompt unchanged when `recall_max` is 0,
+/// nothing relevant is stored, or memory is unavailable (the failure is
+/// logged). Whether the agent uses memory at all is the caller's check.
 pub fn augment_system_prompt(
   system_prompt: String,
   user_text: &str,
   agent: &str,
   language: &str,
+  recall_max: usize,
 ) -> String {
-  let cfg = settings();
-  if !cfg.enabled {
-    return system_prompt;
-  }
-  let recalled = match recall_text(user_text, cfg.recall_max, agent) {
+  let recalled = match recall_text(user_text, recall_max, agent) {
     Ok(r) => r,
     Err(e) => {
       crate::log::log("warning", &format!("memory: recall failed: {e:#}"));

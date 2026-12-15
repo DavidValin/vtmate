@@ -90,6 +90,8 @@ Available tools:
 * `remember`: Retrieves memories relevant to a query (see [Memory](#memory))
 * `store_memory` / `forget_memory`: Store or delete a memory on demand; both are also used automatically after each turn (see [Memory](#memory))
 
+The three memory tools are not needed for memory to work (extraction and recall run on their own, see [Memory](#memory)), so the Tools field of the `Control+S` form does not offer them; write one into the `tools` line by hand if you want the model to look memories up, store or delete them explicitly while talking.
+
 Tool calling works with the local servers (`ollama`, `llama-server`, `openai-compatible-api`), with the hosted providers that speak the OpenAI protocol (`openai-api`, `groq-api`, `mistral-api`, `deepseek-api`, `openrouter-api`, `xai-api`) and with every `*-cli` provider. A cli has no function-calling API, so vtmate describes the tools in the system prompt and the model writes a call as a `<tool_call>{"name": ..., "arguments": {...}}</tool_call>` block, which vtmate executes and feeds back; the block is never spoken. `anthropic-api` and `google-api` answer without tools for now (a warning is logged once per agent).
 
 vtmate supports **dynamic HTTP request tools** — custom API call definitions loaded from JSON files. Each definition registers a new tool that the LLM can call.
@@ -144,8 +146,6 @@ Settings, in `~/.vtmate/settings`:
 
 ```ini
 [memory]
-enabled = true        # store after each reply, recall before the next one
-recall_max = 3        # memories injected into the system prompt per turn
 scope = global        # global | agent, see below
 precheck = true       # yes/no "is there a fact here?" question before extracting, see below
 
@@ -181,7 +181,9 @@ model = llama3.2:3b
 memory_model = llama3.1:8b
 ```
 
-**Editing the memory settings in the popup.** In the `Control+S` popup, press `m` on the agent list to open the memory settings: the four switches (enabled, recall max, scope, pre-check) change with `←`/`→`, and below them the predicate table lists every predicate with its inverse and, when the running agent speaks a language that has a `[predicates-<lang>]` table, its wording in that language. `n` adds a predicate, `e` edits the selected one (its canonical name, inverse, and the translations), `d` deletes it, `Ctrl+S` or the Save button writes the sections to `~/.vtmate/settings` and applies them to the running memory at once; `Esc` goes back, asking first if there are unsaved changes.
+**Memory per agent.** Whether an agent remembers, and how much it recalls, are the agent's own settings, in its `Control+S` form or its `[agent]` section. **Memory** (`memory = true|false`) turns extraction and recall on or off for that agent: OFF, and its turns store nothing, its replies recall nothing, and the two fields below disappear since they have no use. **Recall max** (`memory_recall_max = 3`) is how many memories go into each reply's system prompt, 0 to 10; 0 keeps storing but never recalls. Both lines are only written when they differ from the defaults (on, 3), so an agent without them remembers and recalls 3. An `enabled` or `recall_max` line left in `[memory]` from an older settings file is ignored, with a warning in the log.
+
+**Editing the memory settings in the popup.** In the `Control+S` popup, press `m` on the agent list to open the memory settings: the two switches (scope, pre-check) change with `←`/`→`, and below them the predicate table lists every predicate with its inverse and, when the running agent speaks a language that has a `[predicates-<lang>]` table, its wording in that language. `n` adds a predicate, `e` edits the selected one (its canonical name, inverse, and the translations), `d` deletes it, `Ctrl+S` or the Save button writes the sections to `~/.vtmate/settings` and applies them to the running memory at once; `Esc` goes back, asking first if there are unsaved changes.
 
 **Pre-check.** Small models are poor at holding back: given tools, they turn "do you know the Canary Islands?" into a memory. With `precheck = true` (the default) vtmate first asks the model a one-word question with no tools, whether the message states a fact worth remembering, and only runs the extraction on a yes. That is one extra short call per message; set `precheck = false` to skip it with a model that already shows restraint. Independently of this, a stored fact must still have a subject and object that look like a person, thing or value: questions, requests and whole sentences are refused.
 

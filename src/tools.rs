@@ -59,6 +59,12 @@ pub const BUILTIN_TOOL_NAMES: [&str; 10] = [
   "forget_memory",
 ];
 
+/// The tools that act on the long-term memory. Memory itself needs none of
+/// them (extraction and recall run on their own), so the settings popup
+/// leaves them out of its suggestions; listing one by hand lets the model
+/// manage memory explicitly while talking.
+pub const MEMORY_TOOL_NAMES: [&str; 3] = ["remember", "store_memory", "forget_memory"];
+
 /// One tool an agent can be given in its `tools` setting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolInfo {

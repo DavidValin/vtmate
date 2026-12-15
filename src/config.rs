@@ -19,7 +19,7 @@ use url::Url;
 // API
 // ------------------------------------------------------------------
 
-#[derive(Debug, Deserialize, Serialize, Clone, Default, PartialEq)]
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
 pub struct AgentSettings {
   pub name: String,
   pub language: String,
@@ -35,6 +35,15 @@ pub struct AgentSettings {
   /// model. A small conversational model is often too weak an extractor.
   #[serde(default)]
   pub memory_model: String,
+  /// Whether this agent's turns store and recall memories. `[memory] enabled`
+  /// in the settings file is the master switch; this turns memory off for one
+  /// agent (`memory = false` in its section). On when the line is absent.
+  #[serde(default = "default_memory_on", deserialize_with = "bool_from_str_or_bool")]
+  pub memory: bool,
+  /// Memories recalled into this agent's system prompt per reply. 0 stores
+  /// but never recalls. 3 when the line is absent.
+  #[serde(default = "default_memory_recall_max")]
+  pub memory_recall_max: usize,
   pub system_prompt: String,
   #[serde(deserialize_with = "bool_from_str_or_bool")]
   pub ptt: bool,
@@ -50,6 +59,60 @@ pub struct AgentSettings {
   pub system_prompt_name: Option<String>,
   #[serde(default, deserialize_with = "parse_tools")]
   pub tools: Vec<String>,
+}
+
+/// Spelled out rather than derived so that `memory` starts on, like a
+/// section with no `memory` line; everything else is empty, off or zero.
+impl Default for AgentSettings {
+  fn default() -> Self {
+    AgentSettings {
+      name: String::new(),
+      language: String::new(),
+      tts: String::new(),
+      voice: String::new(),
+      provider: String::new(),
+      baseurl: String::new(),
+      model: String::new(),
+      api_key: String::new(),
+      memory_model: String::new(),
+      memory: true,
+      memory_recall_max: DEFAULT_MEMORY_RECALL_MAX,
+      system_prompt: String::new(),
+      ptt: false,
+      whisper_model_path: String::new(),
+      sound_threshold_peak: 0.0,
+      end_silence_ms: 0,
+      voice_speed: 0.0,
+      system_prompt_name: None,
+      tools: Vec::new(),
+    }
+  }
+}
+
+fn default_memory_on() -> bool {
+  true
+}
+
+/// Memories recalled per reply when an agent does not say.
+pub const DEFAULT_MEMORY_RECALL_MAX: usize = 3;
+/// Most an agent may ask for; the prompt gets long and the hits poor past this.
+pub const MEMORY_RECALL_MAX_LIMIT: usize = 10;
+
+fn default_memory_recall_max() -> usize {
+  DEFAULT_MEMORY_RECALL_MAX
+}
+
+fn validate_memory_recall_max(value: usize) -> Result<(), std::io::Error> {
+  if value > MEMORY_RECALL_MAX_LIMIT {
+    return Err(std::io::Error::new(
+      std::io::ErrorKind::InvalidInput,
+      format!(
+        "memory_recall_max must be between 0 and {}, got {}",
+        MEMORY_RECALL_MAX_LIMIT, value
+      ),
+    ));
+  }
+  Ok(())
 }
 
 #[derive(Parser, Debug, Clone)]
@@ -635,11 +698,9 @@ pub enum MemoryScope {
 /// `[memory]` and `[predicates]` sections of the settings file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemorySettings {
-  /// Store facts after each reply and recall them before the next one.
-  pub enabled: bool,
-  /// Memories injected into the system prompt per turn.
-  pub recall_max: usize,
   /// Whose memories a turn sees; units are tagged with their agent either way.
+  /// (Whether an agent uses memory at all, and how many memories it recalls,
+  /// are the agent's own `memory` and `memory_recall_max` settings.)
   pub scope: MemoryScope,
   /// Ask the model a yes/no "is there a fact here?" question before running
   /// the extraction with tools. One extra short call per turn; much better
@@ -659,8 +720,6 @@ pub struct MemorySettings {
 impl Default for MemorySettings {
   fn default() -> Self {
     Self {
-      enabled: true,
-      recall_max: 3,
       scope: MemoryScope::Global,
       precheck: true,
       predicates: crate::memory::DEFAULT_PREDICATES
@@ -693,21 +752,16 @@ pub fn parse_memory_settings(text: &str) -> Result<MemorySettings, Error> {
         continue;
       };
       match key.trim() {
-        "enabled" => {
-          m.enabled = parse_bool(value).ok_or_else(|| {
-            Error::msg(format!(
-              "[memory] enabled must be true or false, got '{}'",
-              value.trim()
-            ))
-          })?
-        }
-        "recall_max" => {
-          m.recall_max = value.trim().parse().map_err(|_| {
-            Error::msg(format!(
-              "[memory] recall_max must be a whole number, got '{}'",
-              value.trim()
-            ))
-          })?
+        // Both moved to the agents (`memory`, `memory_recall_max` per
+        // [agent]); a settings file from before still loads, the line
+        // simply has no effect.
+        key @ ("enabled" | "recall_max") => {
+          crate::log::log(
+            "warning",
+            &format!(
+              "[memory] {key} is ignored: whether an agent remembers, and how many memories it recalls, are now set per [agent] (memory, memory_recall_max) - see Control+S"
+            ),
+          );
         }
         "precheck" => {
           m.precheck = parse_bool(value).ok_or_else(|| {
@@ -731,7 +785,7 @@ pub fn parse_memory_settings(text: &str) -> Result<MemorySettings, Error> {
         }
         other => {
           return Err(Error::msg(format!(
-            "[memory] unknown setting '{}' (known: enabled, recall_max, scope, precheck)",
+            "[memory] unknown setting '{}' (known: scope, precheck)",
             other
           )));
         }
@@ -841,10 +895,9 @@ pub fn memory_sections_text(m: &MemorySettings) -> String {
   let mut out = format!(
     "[memory]\n\
      # Long-term memory: facts extracted from each conversation turn, recalled\n\
-     # by meaning before the next reply.\n\
-     enabled = {}\n\
-     # Memories injected into the system prompt per turn.\n\
-     recall_max = {}\n\
+     # by meaning before the next reply. Whether an agent remembers at all, and\n\
+     # how many memories it recalls per reply, are set per agent (`memory` and\n\
+     # `memory_recall_max` in its [agent] section, or the Control+S form).\n\
      # Whose memories an agent recalls: `global` (every agent shares them, they\n\
      # are facts about you) or `agent` (each agent only recalls, refreshes and\n\
      # forgets what was stored during its own turns). Every memory is tagged\n\
@@ -860,8 +913,6 @@ pub fn memory_sections_text(m: &MemorySettings) -> String {
      # a memory (subject, predicate, object); the inverse phrases the same fact\n\
      # from the object's side, and both are searchable with\n\
      # --get-memories-by-predicate. Edit, add or remove lines freely.\n",
-    m.enabled,
-    m.recall_max,
     match m.scope {
       MemoryScope::Global => "global",
       MemoryScope::Agent => "agent",
@@ -2202,9 +2253,10 @@ pub fn system_prompt_block_name(raw_value: &str) -> Option<String> {
 /// (empty when the agent is good). The settings popup runs the same ones
 /// before it writes the file, so what it accepts is what vtmate can load.
 pub fn validate_agent(agent: &AgentSettings) -> Vec<String> {
-  let checks: [Result<(), std::io::Error>; 13] = [
+  let checks: [Result<(), std::io::Error>; 14] = [
     validate_agent_name(&agent.name).map(|_| ()),
     validate_tools(&agent.tools),
+    validate_memory_recall_max(agent.memory_recall_max),
     validate_provider(&agent.provider),
     validate_model(&agent.model),
     validate_baseurl(&agent.baseurl, &agent.provider),
@@ -2279,6 +2331,13 @@ pub fn save_settings(agents_path: &std::path::Path, agents: &[AgentSettings]) ->
     }
     if !agent.memory_model.trim().is_empty() {
       out.push_str(&format!("memory_model = {}\n", agent.memory_model.trim()));
+    }
+    // on and 3 are the defaults, so only the exceptions are written
+    if !agent.memory {
+      out.push_str("memory = false\n");
+    }
+    if agent.memory_recall_max != DEFAULT_MEMORY_RECALL_MAX {
+      out.push_str(&format!("memory_recall_max = {}\n", agent.memory_recall_max));
     }
     out.push_str(&format!("system_prompt = {}\n", prompt_value));
     out.push_str(&format!(
@@ -2795,17 +2854,17 @@ mod memory_settings_tests {
   fn defaults_when_sections_absent() {
     let m = parse_memory_settings("[general]\nselected_agent = x\n").unwrap();
     assert_eq!(m, MemorySettings::default());
-    assert!(m.enabled);
-    assert_eq!(m.recall_max, 3);
+    assert_eq!(m.scope, MemoryScope::Global);
+    assert!(m.precheck);
     assert_eq!(m.predicates.len(), crate::memory::DEFAULT_PREDICATES.len());
   }
 
   #[test]
   fn parses_memory_and_predicates() {
+    // `enabled` and `recall_max` are from before they moved to the agents:
+    // a file that still has them loads, they just change nothing
     let text = "[memory]\nenabled = no\nrecall_max = 5\nscope = Agent\nprecheck = off\n\n[predicates]\n# comment\nSaid = was said BY\nlives in = is home of\nis =\n";
     let m = parse_memory_settings(text).unwrap();
-    assert!(!m.enabled);
-    assert_eq!(m.recall_max, 5);
     assert_eq!(m.scope, MemoryScope::Agent);
     assert!(!m.precheck);
     assert_eq!(
@@ -2822,8 +2881,6 @@ mod memory_settings_tests {
 
   #[test]
   fn rejects_bad_values() {
-    assert!(parse_memory_settings("[memory]\nenabled = maybe\n").is_err());
-    assert!(parse_memory_settings("[memory]\nrecall_max = many\n").is_err());
     assert!(parse_memory_settings("[memory]\nrecal_max = 2\n").is_err());
     assert!(parse_memory_settings("[memory]\nscope = mine\n").is_err());
     assert!(parse_memory_settings("[memory]\nprecheck = sometimes\n").is_err());
@@ -2842,8 +2899,6 @@ mod memory_settings_tests {
   #[test]
   fn sections_text_round_trips_any_settings() {
     let mut m = MemorySettings::default();
-    m.enabled = false;
-    m.recall_max = 7;
     m.scope = MemoryScope::Agent;
     m.precheck = false;
     m.predicates = vec![("said".into(), "was said by".into()), ("owns".into(), String::new())];
@@ -2897,7 +2952,7 @@ mod memory_settings_tests {
     assert!(split_leading_sections(text).unknown.is_empty());
 
     // Without tables of its own, a file keeps the default Spanish one.
-    let m = parse_memory_settings("[memory]\nrecall_max = 2\n").unwrap();
+    let m = parse_memory_settings("[memory]\nprecheck = false\n").unwrap();
     assert!(m.translations.contains_key("es"));
 
     let bad = [

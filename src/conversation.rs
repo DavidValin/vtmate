@@ -612,12 +612,13 @@ pub fn conversation_thread(
         let in_debate = GLOBAL_STATE
           .get()
           .map_or(false, |s| s.debate_enabled.load(Ordering::SeqCst));
-        let system_prompt = if in_debate {
+        let system_prompt = if in_debate || !state.memory_enabled.load(Ordering::Relaxed) {
           system_prompt
         } else {
           let agent = state.agent_name.lock().unwrap().clone();
           let language = state.language.lock().unwrap().clone();
-          crate::memory::augment_system_prompt(system_prompt, &user_text, &agent, &language)
+          let recall_max = state.memory_recall_max.load(Ordering::Relaxed) as usize;
+          crate::memory::augment_system_prompt(system_prompt, &user_text, &agent, &language, recall_max)
         };
         let hist = conversation_history.lock().unwrap();
         let mut messages = Vec::new();
@@ -1282,10 +1283,16 @@ fn react_loop_inner(
   let system_prompt = settings.system_prompt.replace("\\n", "\n");
   let system_prompt = augment_system_prompt(system_prompt, available_tools);
   // Long-term memory recall: conversation mode only, never inside a debate.
-  let system_prompt = if state.debate_enabled.load(Ordering::SeqCst) {
+  let system_prompt = if state.debate_enabled.load(Ordering::SeqCst) || !settings.memory {
     system_prompt
   } else {
-    crate::memory::augment_system_prompt(system_prompt, &user_msg, &settings.name, &settings.language)
+    crate::memory::augment_system_prompt(
+      system_prompt,
+      &user_msg,
+      &settings.name,
+      &settings.language,
+      settings.memory_recall_max,
+    )
   };
 
   let assistant_name = settings.name.clone();
@@ -1792,10 +1799,16 @@ fn handle_reply(
   // Build messages for LLM. Long-term memory recall goes into the system
   // prompt in conversation mode only, never inside a debate.
   let system_prompt = settings.system_prompt.clone();
-  let system_prompt = if state.debate_enabled.load(Ordering::SeqCst) {
+  let system_prompt = if state.debate_enabled.load(Ordering::SeqCst) || !settings.memory {
     system_prompt
   } else {
-    crate::memory::augment_system_prompt(system_prompt, &user_msg, &settings.name, &settings.language)
+    crate::memory::augment_system_prompt(
+      system_prompt,
+      &user_msg,
+      &settings.name,
+      &settings.language,
+      settings.memory_recall_max,
+    )
   };
   let messages =
     create_full_context_messages(system_prompt, user_msg.clone(), conversation_history);

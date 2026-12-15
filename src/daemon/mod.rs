@@ -342,12 +342,8 @@ pub fn request_stop() {
 /// (`server::handle_connection` answers status and imports, refuses attach
 /// and control). When another vtmate already owns the socket it also owns
 /// the store, so this session runs without memory and says so, instead of
-/// failing on sled's lock at the first recall. Nothing to own when memory is
-/// off in the settings.
+/// failing on sled's lock at the first recall.
 pub fn serve_session_socket() {
-  if !crate::memory::settings().enabled {
-    return;
-  }
   match bind_listener() {
     Ok(listener) => {
       let _ = server::INFO.set(server::DaemonInfo {
@@ -515,11 +511,9 @@ pub fn run_foreground(args: &Args) -> ! {
   crate::assets::ensure_assets_env();
   crate::assets::ensure_supertonic2_assets();
   crate::assets::ensure_supertonic3_assets();
-  if crate::memory::settings().enabled {
-    // extraction, recall and ipc imports all embed with this model
-    crate::assets::ensure_memory_embedding_assets();
-    crate::embedding::warm_up();
-  }
+  // extraction, recall and ipc imports all embed with this model
+  crate::assets::ensure_memory_embedding_assets();
+  crate::embedding::warm_up();
 
   let channels = engine::Channels::new();
   crate::log::set_tx_ui_sender(channels.tx_ui.clone());

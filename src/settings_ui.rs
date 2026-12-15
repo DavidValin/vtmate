@@ -66,6 +66,8 @@ pub enum Field {
   Provider,
   BaseUrl,
   Model,
+  Memory,
+  MemoryRecall,
   MemoryModel,
   Tools,
   ApiKey,
@@ -75,7 +77,7 @@ pub enum Field {
   SystemPrompt,
 }
 
-pub const FIELDS: [Field; 16] = [
+pub const FIELDS: [Field; 18] = [
   Field::Name,
   Field::Tts,
   Field::Language,
@@ -89,6 +91,9 @@ pub const FIELDS: [Field; 16] = [
   Field::Provider,
   Field::BaseUrl,
   Field::Model,
+  Field::Memory,
+  // both hidden while Memory is OFF - see `visible_fields`
+  Field::MemoryRecall,
   Field::MemoryModel,
   Field::Tools,
   Field::ApiKey,
@@ -169,8 +174,19 @@ impl Form {
       field_text(&self.draft, field)
     }
   }
+  /// Every tool the agents file accepts.
   fn tool_names(&self) -> Vec<String> {
     self.tools_available.iter().map(|(n, _)| n.clone()).collect()
+  }
+  /// The tools the suggestion list offers: memory works without its tools,
+  /// so they are left for the file (see `tools::MEMORY_TOOL_NAMES`).
+  fn offered_tool_names(&self) -> Vec<String> {
+    self
+      .tools_available
+      .iter()
+      .map(|(n, _)| n.clone())
+      .filter(|n| !crate::tools::MEMORY_TOOL_NAMES.contains(&n.as_str()))
+      .collect()
   }
 }
 
@@ -770,7 +786,7 @@ fn form_key(ui: &mut SettingsUi, k: &KeyEvent) {
 /// the first row goes back to the input, and ↑ from the input or ↓ past the
 /// last row leave the field the way they do anywhere else.
 fn tools_key(ui: &mut SettingsUi, k: &KeyEvent) -> bool {
-  let names = ui.form.tool_names();
+  let names = ui.form.offered_tool_names();
   let suggestions = tool_suggestions(&ui.form.tools_text, ui.form.caret, &names);
   match k.code {
     KeyCode::Down if !suggestions.is_empty() => match ui.form.tools_pick {
@@ -817,7 +833,7 @@ fn tools_key(ui: &mut SettingsUi, k: &KeyEvent) -> bool {
 /// an empty entry highlights nothing, so those keys move on instead.
 fn after_tools_edit(ui: &mut SettingsUi) {
   let (start, end) = tools_token_at(&ui.form.tools_text, ui.form.caret);
-  let names = ui.form.tool_names();
+  let names = ui.form.offered_tool_names();
   ui.form.tools_pick = if start == end
     || tool_suggestions(&ui.form.tools_text, ui.form.caret, &names).is_empty()
   {
@@ -1045,6 +1061,14 @@ fn step_value(ui: &mut SettingsUi, field: Field, direction: i32) {
       draft.whisper_model_path = cycle(&whisper_options, &draft.whisper_model_path, direction);
     }
     Field::Ptt => draft.ptt = !draft.ptt,
+    Field::Memory => draft.memory = !draft.memory,
+    Field::MemoryRecall => {
+      draft.memory_recall_max = if direction > 0 {
+        (draft.memory_recall_max + 1).min(crate::config::MEMORY_RECALL_MAX_LIMIT)
+      } else {
+        draft.memory_recall_max.saturating_sub(1)
+      }
+    }
     Field::VoiceSpeed => {
       let steps = ((draft.voice_speed - 0.6) * 10.0).round() as i32 + direction;
       draft.voice_speed = 0.6 + (steps.clamp(0, 12) as f32) / 10.0;
@@ -1113,6 +1137,8 @@ impl Field {
       Field::Provider => "LLM provider",
       Field::BaseUrl => "Base url",
       Field::Model => "LLM model",
+      Field::Memory => "Memory",
+      Field::MemoryRecall => "Recall max",
       Field::MemoryModel => "Memory model",
       Field::Tools => "Tools",
       Field::ApiKey => "Api key",
@@ -1135,6 +1161,8 @@ impl Field {
       Field::Provider => "←/→ where the answers come from; hosted ones need an api key",
       Field::BaseUrl => "host and port of a local server, empty for a hosted provider's default",
       Field::Model => "model name as the provider spells it, e.g. llama3.2:3b",
+      Field::Memory => "←/→ ON remembers facts from this agent's turns and recalls them, OFF leaves memory out for it",
+      Field::MemoryRecall => "←/→ memories recalled into each reply's prompt (0 to 10); 0 stores but never recalls",
       Field::MemoryModel => "model that extracts memories, on the same provider; empty uses the LLM model",
       Field::Tools => "type to filter, ↑/↓ pick a tool, TAB or ENTER adds it; a comma separates them",
       Field::ApiKey => "hosted providers only; empty falls back to the provider's env var",
@@ -1157,7 +1185,13 @@ impl Field {
   fn is_select(self) -> bool {
     matches!(
       self,
-      Field::Tts | Field::Language | Field::Voice | Field::Provider | Field::Ptt
+      Field::Tts
+        | Field::Language
+        | Field::Voice
+        | Field::Provider
+        | Field::Ptt
+        | Field::Memory
+        | Field::MemoryRecall
     )
   }
 }
@@ -1475,6 +1509,8 @@ fn visible_fields(agent: &AgentSettings) -> Vec<Field> {
   // vtmate's own to redirect either
   let hide_base_url = hide_api_key || crate::llm::is_cloud_provider(&p);
   let hide_live_only = agent.ptt;
+  // recall count and memory model are pointless for an agent whose memory is off
+  let hide_memory_details = !agent.memory;
   FIELDS
     .iter()
     .copied()
@@ -1482,6 +1518,7 @@ fn visible_fields(agent: &AgentSettings) -> Vec<Field> {
       !(hide_api_key && *f == Field::ApiKey)
         && !(hide_base_url && *f == Field::BaseUrl)
         && !(hide_live_only && matches!(f, Field::Threshold | Field::EndSilence))
+        && !(hide_memory_details && matches!(f, Field::MemoryRecall | Field::MemoryModel))
     })
     .collect()
 }
@@ -1538,6 +1575,8 @@ fn default_agent() -> AgentSettings {
     model: "llama3.2:3b".to_string(),
     api_key: String::new(),
     memory_model: String::new(),
+    memory: true,
+    memory_recall_max: crate::config::DEFAULT_MEMORY_RECALL_MAX,
     system_prompt: "You are a helpful assistant.".to_string(),
     ptt: true,
     whisper_model_path: "~/.whisper-models/ggml-tiny.bin".to_string(),
@@ -2037,8 +2076,9 @@ fn form_lines(ui: &SettingsUi, inner: usize, rows: u16) -> (String, Vec<String>,
 /// names no known tool), then the tools that match the entry at the caret,
 /// the highlighted one marked, scrolled so it stays in view.
 fn tools_suggestion_lines(form: &Form, width: usize) -> Vec<String> {
+  // known: what the file accepts; offered: what the list suggests
   let names = form.tool_names();
-  let suggestions = tool_suggestions(&form.tools_text, form.caret, &names);
+  let suggestions = tool_suggestions(&form.tools_text, form.caret, &form.offered_tool_names());
   let (start, end) = tools_token_at(&form.tools_text, form.caret);
   let typing: String = form.tools_text.chars().skip(start).take(end - start).collect();
   let mut lines: Vec<String> = Vec::new();
@@ -2273,6 +2313,19 @@ fn field_value(
         let options = model_options.to_vec();
         let at = options.iter().position(|o| *o == agent.model);
         (agent.model.clone(), options, at)
+      }
+      Field::Memory => {
+        let options = vec!["OFF".to_string(), "ON".to_string()];
+        let value = if agent.memory { "ON" } else { "OFF" }.to_string();
+        (value, options, Some(agent.memory as usize))
+      }
+      Field::MemoryRecall => {
+        let options: Vec<String> = (0..=crate::config::MEMORY_RECALL_MAX_LIMIT)
+          .map(|n| n.to_string())
+          .collect();
+        let value = agent.memory_recall_max.to_string();
+        let at = options.iter().position(|o| *o == value);
+        (value, options, at)
       }
       _ => {
         let options = vec!["OFF".to_string(), "ON".to_string()];
@@ -2831,7 +2884,9 @@ mod prompt_wrap_tests {
 // ------------------------------------------------------------------
 
 /// Switch rows above the predicate table: enabled, recall max, scope, pre-check.
-const MEMORY_SWITCHES: usize = 4;
+/// Rows above the predicate table: scope and pre-check. (Whether an agent
+/// remembers, and how many memories it recalls, are on the agent's form.)
+const MEMORY_SWITCHES: usize = 2;
 
 /// The memory settings being edited: the `[memory]` switches and the
 /// predicate table (canonical wording plus the live agent's language), on a
@@ -3001,22 +3056,15 @@ fn step_memory_switch(ui: &mut SettingsUi, forward: bool) {
   use crate::config::MemoryScope;
   let cursor = ui.memory.cursor;
   let m = &mut ui.memory.settings;
+  let _ = forward; // both rows are two-way switches
   match cursor {
-    0 => m.enabled = !m.enabled,
-    1 => {
-      m.recall_max = if forward {
-        (m.recall_max + 1).min(10)
-      } else {
-        m.recall_max.saturating_sub(1)
-      }
-    }
-    2 => {
+    0 => {
       m.scope = match m.scope {
         MemoryScope::Global => MemoryScope::Agent,
         MemoryScope::Agent => MemoryScope::Global,
       }
     }
-    3 => m.precheck = !m.precheck,
+    1 => m.precheck = !m.precheck,
     _ => {}
   }
 }
@@ -3276,17 +3324,19 @@ fn memory_lines(ui: &SettingsUi, inner: usize, rows: u16) -> (String, Vec<String
     )
   };
   let mut lines = vec![
-    switch("Enabled", if m.enabled { "ON" } else { "OFF" }, me.cursor == 0),
-    switch("Recall max", &m.recall_max.to_string(), me.cursor == 1),
     switch(
       "Scope",
       match m.scope {
         MemoryScope::Global => "global",
         MemoryScope::Agent => "agent",
       },
-      me.cursor == 2,
+      me.cursor == 0,
     ),
-    switch("Pre-check", if m.precheck { "ON" } else { "OFF" }, me.cursor == 3),
+    switch("Pre-check", if m.precheck { "ON" } else { "OFF" }, me.cursor == 1),
+    format!(
+      "{}on/off and how many memories a reply recalls: per agent, in its form (Memory, Recall max){}",
+      DIM, OFF
+    ),
     String::new(),
   ];
 
@@ -3440,14 +3490,10 @@ mod memory_screen_tests {
   fn switches_toggle_and_step() {
     let mut ui = ui_on_memory("en");
     let mut commit = false;
-    memory_key(&mut ui, &press(KeyCode::Right), &mut commit);
-    assert!(!ui.memory.settings.enabled);
-    memory_key(&mut ui, &press(KeyCode::Down), &mut commit);
-    memory_key(&mut ui, &press(KeyCode::Right), &mut commit);
-    assert_eq!(ui.memory.settings.recall_max, 4);
-    memory_key(&mut ui, &press(KeyCode::Down), &mut commit);
     memory_key(&mut ui, &press(KeyCode::Enter), &mut commit);
     assert_eq!(ui.memory.settings.scope, MemoryScope::Agent);
+    memory_key(&mut ui, &press(KeyCode::Right), &mut commit);
+    assert_eq!(ui.memory.settings.scope, MemoryScope::Global);
     memory_key(&mut ui, &press(KeyCode::Down), &mut commit);
     memory_key(&mut ui, &press(KeyCode::Left), &mut commit);
     assert!(!ui.memory.settings.precheck);
@@ -3551,8 +3597,9 @@ mod tools_field_tests {
     KeyEvent::new(code, KeyModifiers::NONE)
   }
 
+  /// The tools the list offers in these tests.
   fn names() -> Vec<String> {
-    ["web_fetch", "search", "read_file", "remember"]
+    ["web_fetch", "search", "read_file", "grep"]
       .iter()
       .map(|s| s.to_string())
       .collect()
@@ -3580,8 +3627,10 @@ mod tools_field_tests {
         cursor,
         caret: text.chars().count(),
         tools_text: text.to_string(),
+        // a memory tool is known (the file accepts it) but never offered
         tools_available: names()
           .into_iter()
+          .chain(std::iter::once("remember".to_string()))
           .map(|n| (n.clone(), format!("does {}", n)))
           .collect(),
         ..Form::default()
@@ -3616,10 +3665,10 @@ mod tools_field_tests {
     assert_eq!(tool_suggestions("", 0, &all), all);
     assert_eq!(
       tool_suggestions("web_fetch, ", 11, &all),
-      vec!["search", "read_file", "remember"]
+      vec!["search", "read_file", "grep"]
     );
     // prefix matches come before plain substring matches, case-insensitive
-    assert_eq!(tool_suggestions("RE", 2, &all), vec!["read_file", "remember"]);
+    assert_eq!(tool_suggestions("RE", 2, &all), vec!["read_file", "grep"]);
     assert_eq!(tool_suggestions("ea", 2, &all), vec!["search", "read_file"]);
     // the entry being edited is not counted as already listed
     assert_eq!(tool_suggestions("search", 6, &all), vec!["search"]);
@@ -3635,8 +3684,8 @@ mod tools_field_tests {
     );
     // in the middle of the list the rest stays, caret right after the name
     assert_eq!(
-      accept_tool("web_fetch, sea, remember", 14, "search"),
-      ("web_fetch, search, remember".to_string(), 17)
+      accept_tool("web_fetch, sea, grep", 14, "search"),
+      ("web_fetch, search, grep".to_string(), 17)
     );
   }
 
@@ -3685,7 +3734,7 @@ mod tools_field_tests {
     assert_eq!(ui.form.cursor, tools_cursor - 1);
     // ↓ past the last row moves on too
     let mut ui = ui_on_tools("web_fetch, search, read_file, ");
-    form_key(&mut ui, &press(KeyCode::Down)); // remember, the only row left
+    form_key(&mut ui, &press(KeyCode::Down)); // grep, the only row left
     assert_eq!(ui.form.tools_pick, Some(0));
     form_key(&mut ui, &press(KeyCode::Down));
     assert_eq!(ui.form.cursor, tools_cursor + 1);
@@ -3724,6 +3773,62 @@ mod tools_field_tests {
     let lines = tools_suggestion_lines(&ui.form, 70);
     assert!(lines[0].contains(CYAN));
     assert!(lines[1].contains("▸ search"));
+  }
+
+  #[test]
+  fn memory_tools_are_known_but_never_offered() {
+    let ui = ui_on_tools("remember, ");
+    let lines = tools_suggestion_lines(&ui.form, 70);
+    assert!(lines[0].contains(CYAN), "a listed memory tool is not a typo: {}", lines[0]);
+    assert!(!lines.iter().any(|l| l.contains("remember")));
+    let mut ui = ui_on_tools("rem");
+    assert_eq!(ui.form.tools_pick, None, "nothing offered matches 'rem'");
+    let lines = tools_suggestion_lines(&ui.form, 70);
+    assert!(lines[1].contains("no tool matches 'rem'"), "{}", lines[1]);
+    // TAB with nothing highlighted moves on, leaving the typed text alone
+    let tools_cursor = ui.form.cursor;
+    form_key(&mut ui, &press(KeyCode::Tab));
+    assert_eq!(ui.form.cursor, tools_cursor + 1);
+    assert_eq!(ui.form.tools_text, "rem");
+  }
+
+  #[test]
+  fn memory_switch_hides_the_memory_details_and_round_trips() {
+    let mut ui = ui_on_tools("");
+    assert!(ui.form.fields().contains(&Field::MemoryModel));
+    assert!(ui.form.fields().contains(&Field::MemoryRecall));
+    ui.form.cursor = ui.form.fields().iter().position(|f| *f == Field::Memory).unwrap();
+    form_key(&mut ui, &press(KeyCode::Left));
+    assert!(!ui.form.draft.memory);
+    assert!(!ui.form.fields().contains(&Field::MemoryModel));
+    assert!(!ui.form.fields().contains(&Field::MemoryRecall));
+    form_key(&mut ui, &press(KeyCode::Right));
+    assert!(ui.form.draft.memory);
+    assert!(ui.form.fields().contains(&Field::MemoryModel));
+  }
+
+  #[test]
+  fn recall_max_steps_between_zero_and_the_limit() {
+    let mut ui = ui_on_tools("");
+    ui.form.cursor = ui.form.fields().iter().position(|f| *f == Field::MemoryRecall).unwrap();
+    assert_eq!(ui.form.draft.memory_recall_max, crate::config::DEFAULT_MEMORY_RECALL_MAX);
+    form_key(&mut ui, &press(KeyCode::Right));
+    assert_eq!(ui.form.draft.memory_recall_max, 4);
+    for _ in 0..20 {
+      form_key(&mut ui, &press(KeyCode::Right));
+    }
+    assert_eq!(ui.form.draft.memory_recall_max, crate::config::MEMORY_RECALL_MAX_LIMIT);
+    for _ in 0..20 {
+      form_key(&mut ui, &press(KeyCode::Left));
+    }
+    assert_eq!(ui.form.draft.memory_recall_max, 0);
+    let (_, lines, _) = form_lines(&ui, 90, 40);
+    let plain: Vec<String> = lines.iter().map(|l| crate::util::_strip_ansi(l)).collect();
+    assert!(
+      plain.iter().any(|l| l.contains("Recall max") && l.contains("◂ 0")),
+      "{:?}",
+      plain
+    );
   }
 
   #[test]
