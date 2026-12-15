@@ -235,7 +235,9 @@ settings errors.
 The turn's language travels on the journal `TurnScope` (`current_language`).
 `localized_predicates(lang)` is the per-language view (canonical wording for
 untranslated entries; one warning per language without a table);
-`predicate_names_for` feeds the tool enums and the extraction instruction;
+`predicate_names_for` feeds the tool enums and the extraction instruction, whose
+predicate advice (`extraction::predicate_guidance`) is generated from the same
+table, so it only names configured predicates, in the agent's wording;
 `build_context_in` words recall text, the `remember` output and the
 `forget_memory` reply; `canonical_from_any` maps a name or inverse written in
 any language back to the canonical predicate (exact), and `resolve_predicate`

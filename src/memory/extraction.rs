@@ -214,6 +214,9 @@ pub fn messages(history_tail: &[ChatMessage], language: &str) -> Option<Vec<Chat
     transcript.push('\n');
   }
 
+  let localized = crate::memory::localized_predicates(language);
+  let guide = predicate_guidance(&localized);
+  let allowed: Vec<&str> = localized.iter().map(|(_, name, _)| name.as_str()).collect();
   let instruction = format!(
     "You maintain the assistant's long-term memory about the user. You will receive the user's \
      recent messages (the assistant's replies are left out: only what the user said counts, \
@@ -232,28 +235,22 @@ pub fn messages(history_tail: &[ChatMessage], language: &str) -> Option<Vec<Chat
      Each fact is subject / predicate / object. The subject is the person or thing the fact is \
      about: the user themselves when they talk about themselves (their name if they have said \
      it, otherwise the word \"user\"), but when the user reports what someone else said, did, \
-     wants or is, that person is the subject, never the user. For reported speech the predicate \
-     is \"said\" (or \"said to\" with the listener as object) and the object is what was said, \
-     in full. Never a verb or a piece of the sentence as subject. The object is \
+     wants or is, that person is the subject, never the user.{} Never a verb or a piece of the \
+     sentence as subject. The object is \
      the value of the fact and carries ALL the detail the user gave: the place, the thing, the \
      amount, and every qualifier the user gave (price, time, companions, purpose). Never shorten \
      it to one generic word: keep the place and the qualifiers in the object. A message with \
      several distinct pieces of information yields several facts. Write subject and object in \
-     {}. The predicate MUST be exactly one of these, and nothing else: {}. Choose the one that \
-     says what the user did or feels: \"wanted\" for wishes and plans (\"I want to visit\", \"I \
-     would like\"), \"planned\" for decided plans, \"likes\" / \"prefers\" for tastes, \"is\" / \
-     \"has\" / \"lives in\" / \"works at\" for plain facts about someone; \"knows\" only when \
-     the user says they know someone or something.\n\
+     {}. The predicate MUST be exactly one of these, and nothing else: {}.{}\n\
      \n\
      An event the user mentions (an interview, a meeting, an appointment, a trip, a deadline) \
-     is stored as the event, under \"planned\" or \"has\", with what it is for and when it is \
+     is stored as the event{}, with what it is for and when it is \
      inside the object, and with the timestamp argument set when the user gives a time. For a \
      wish or plan the object is the thing wished or planned in full, place included: the whole \
      \"a trip to <place>\", never just the place name. Never turn a \
      future, hoped-for or hypothetical thing into a present fact: an interview for a role \
      does not mean the user has the role; wanting to visit a place does not mean they live \
-     there. State predicates (\"is\", \"has\", \"lives in\", \"works at\") are only for what is \
-     true of the user right now.\n\
+     there.{}\n\
      \n\
      Store only what the LAST message itself says. Facts from the earlier messages were \
      already stored; do not store them again, and never store anything that is not in the \
@@ -265,8 +262,13 @@ pub fn messages(history_tail: &[ChatMessage], language: &str) -> Option<Vec<Chat
      If the user says a previously known fact is wrong, outdated or should be forgotten, call \
      forget_memory with its subject (and predicate and object when known). Do not answer in \
      prose.",
+    guide.reported_speech,
     language_name(language),
-    crate::memory::predicate_names_for(language).join(", ")
+    allowed.join(", "),
+    guide.choose,
+    guide.event_under,
+    guide.states
+  );
   );
   Some(vec![
     ChatMessage {
@@ -346,6 +348,84 @@ pub fn answer_is_yes(answer: &str) -> bool {
   false
 }
 
+/// Sentences of the extraction instruction that name predicates. Built from
+/// the configured table in the agent's language, so a renamed or removed
+/// predicate is never recommended and a Spanish agent is told about
+/// "vive en", not "lives in". Each sentence is empty when the predicates it
+/// would mention are not configured.
+#[derive(Debug, Default, PartialEq)]
+pub struct PredicateGuidance {
+  /// " For reported speech the predicate is ..." (leading space), or empty.
+  pub reported_speech: String,
+  /// " Choose the one that says ..." (leading space), or empty.
+  pub choose: String,
+  /// ", under X or Y" (leading comma), or empty.
+  pub event_under: String,
+  /// " State predicates (...) are only for ..." (leading space), or empty.
+  pub states: String,
+}
+
+/// `localized` is `memory::localized_predicates(language)`: `(canonical, name, inverse)`.
+pub fn predicate_guidance(localized: &[(String, String, String)]) -> PredicateGuidance {
+  let name = |canonical: &str| -> Option<String> {
+    localized
+      .iter()
+      .find(|(c, _, _)| c == canonical)
+      .map(|(_, n, _)| format!("\"{n}\""))
+  };
+  let names = |canonicals: &[&str]| -> Vec<String> { canonicals.iter().filter_map(|c| name(c)).collect() };
+
+  let mut g = PredicateGuidance::default();
+
+  if let Some(said) = name("said") {
+    let to = name("said to")
+      .map(|s| format!(" (or {s} with the listener as object)"))
+      .unwrap_or_default();
+    g.reported_speech = format!(
+      " For reported speech the predicate is {said}{to} and the object is what was said, in full."
+    );
+  }
+
+  let mut hints: Vec<String> = Vec::new();
+  if let Some(p) = name("wanted") {
+    hints.push(format!("{p} for wishes and plans (\"I want to visit\", \"I would like\")"));
+  }
+  if let Some(p) = name("planned") {
+    hints.push(format!("{p} for decided plans and scheduled events"));
+  }
+  let tastes = names(&["likes", "dislikes", "prefers"]);
+  if !tastes.is_empty() {
+    hints.push(format!("{} for tastes", tastes.join(" / ")));
+  }
+  let states = names(&["is", "has", "lives in", "works at"]);
+  if !states.is_empty() {
+    hints.push(format!("{} for plain facts about someone", states.join(" / ")));
+  }
+  if let Some(p) = name("heard") {
+    hints.push(format!("{p} for something the user says they heard, with what they heard as the object"));
+  }
+  if let Some(p) = name("knows") {
+    hints.push(format!("{p} only when the user says they know someone or something"));
+  }
+  if !hints.is_empty() {
+    g.choose = format!(" Choose the one that says what the user did or feels: {}.", hints.join("; "));
+  }
+
+  let under = names(&["planned", "has"]);
+  if !under.is_empty() {
+    g.event_under = format!(", under {}", under.join(" or "));
+  }
+
+  let state_list = names(&["is", "has", "lives in", "works at", "owns", "is called"]);
+  if !state_list.is_empty() {
+    g.states = format!(
+      " State predicates ({}) are only for what is true of the user right now.",
+      state_list.join(", ")
+    );
+  }
+  g
+}
+
 /// English name of an agent `language` code, for prompts; the code itself when unknown.
 pub fn language_name(code: &str) -> String {
   let code = code.trim().to_lowercase();
@@ -410,7 +490,8 @@ mod tests {
     assert_eq!(messages.len(), 2);
     assert_eq!(messages[0].role, "system");
     assert!(messages[0].content.contains("in Spanish"));
-    assert!(messages[0].content.contains("lives in"), "lists the allowed predicates");
+    assert!(messages[0].content.contains("vive en"), "lists the allowed predicates in the agent's language");
+    assert!(!messages[0].content.contains("\"lives in\""), "no English predicate names for a Spanish agent");
     assert_eq!(messages[1].role, "user");
     assert_eq!(
       messages[1].content,
@@ -487,5 +568,40 @@ mod tests {
     assert_eq!(language_name("pt-BR"), "Portuguese");
     assert_eq!(language_name(""), "the user's language");
     assert_eq!(language_name("xx"), "the language with code 'xx'");
+  }
+}
+
+#[cfg(test)]
+mod guidance_tests {
+  use super::*;
+
+  fn table(rows: &[(&str, &str)]) -> Vec<(String, String, String)> {
+    rows.iter().map(|(c, n)| (c.to_string(), n.to_string(), String::new())).collect()
+  }
+
+  #[test]
+  fn names_only_configured_predicates_in_their_wording() {
+    let g = predicate_guidance(&table(&[
+      ("said", "dijo"),
+      ("said to", "le dijo a"),
+      ("wanted", "quiso"),
+      ("lives in", "vive en"),
+      ("planned", "planeó"),
+    ]));
+    assert!(g.reported_speech.contains("\"dijo\"") && g.reported_speech.contains("\"le dijo a\""));
+    assert!(g.choose.contains("\"quiso\" for wishes"));
+    assert!(g.choose.contains("\"vive en\" for plain facts"));
+    assert!(!g.choose.contains("likes") && !g.choose.contains("heard"), "{}", g.choose);
+    assert_eq!(g.event_under, ", under \"planeó\"");
+    assert_eq!(g.states, " State predicates (\"vive en\") are only for what is true of the user right now.");
+    assert!(!format!("{g:?}").contains("\"wanted\""), "English names never leak into a translated table");
+  }
+
+  #[test]
+  fn empty_when_nothing_relevant_is_configured() {
+    let g = predicate_guidance(&table(&[("flew to", "flew to"), ("met with", "met with")]));
+    assert_eq!(g, PredicateGuidance::default());
+    let full = messages(&[ChatMessage { role: "user".into(), content: "x".into(), ..Default::default() }], "en").unwrap();
+    assert!(full[0].content.contains("\"heard\" for something the user says they heard"), "defaults are all there in English");
   }
 }
