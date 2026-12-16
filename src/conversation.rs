@@ -1724,13 +1724,11 @@ fn react_loop_inner(
       // guideline in augment_system_prompt (a real possibility - it's a
       // prompt instruction, not enforced) - fall back to a generic spoken
       // announcement so a tool call is never silent.
-      speak_phrase(
+      speak_filler(
         tx_ui,
         tts_tx,
         tts_done_rx,
-        conversation_history,
-        &filler_phrase(tool_call_announcement_filler(&settings.language)),
-        &assistant_name_for_closure,
+        tool_call_announcement_filler(&settings.language),
         my_interrupt,
         &settings.voice,
       );
@@ -1807,13 +1805,11 @@ fn react_loop_inner(
         // call fails..." guideline in augment_system_prompt) - otherwise a
         // broken tool can go through several silent retries before anything
         // is heard.
-        speak_phrase(
+        speak_filler(
           tx_ui,
           tts_tx,
           tts_done_rx,
-          conversation_history,
-          &filler_phrase(tool_failure_filler(&settings.language)),
-          &assistant_name_for_closure,
+          tool_failure_filler(&settings.language),
           my_interrupt,
           &settings.voice,
         );
@@ -1959,7 +1955,7 @@ fn augment_system_prompt(
     if available_tools.iter().any(|t| crate::tools::todo::TOOL_NAMES.contains(&t.as_str())) {
       system_prompt.push_str("        - There is one TODO list and it persists across restarts. Call todo_get at the start of work that might already be tracked and continue it with todo_update and todo_set_status; todo_define replaces the whole list, so use it only for new work. Add subtasks with todo_update (op add, path of the parent task).\n");
     }
-    system_prompt.push_str("        - Before calling a tool, say a brief phrase (3-6 words) in the same language as the rest of your reply, saying in your own words what you are about to do, as normal reply text, not inside the tool call itself.\n");
+    system_prompt.push_str("        - Before calling a tool, say a brief phrase (3-6 words) in the same language as the rest of your reply, saying in your own words what you are about to do, as normal reply text without quotation marks, not inside the tool call itself. Never write out a tool's result yourself: call the tool and let its result speak.\n");
     system_prompt.push_str("        - If a tool call fails or its result doesn't actually help, briefly say so (in the same language) before trying a different approach, instead of silently retrying.\n");
     system_prompt.push_str(&format!("        Current date: {}\n", current_date));
     system_prompt.push_str(&format!("        Current working directory: {}\n", cwd));
@@ -2414,13 +2410,23 @@ pub(crate) fn normalize_tool_call(tc: &serde_json::Value, iteration: i32, index:
   }
 }
 
-/// A fixed filler as a phrase `speak_phrase` accepts: displayed and spoken
-/// verbatim.
-fn filler_phrase(text: &str) -> SpokenPhrase {
-  SpokenPhrase {
-    text: text.to_string(),
-    tts: text.to_string(),
-  }
+/// Display (dimmed) and speak one of vtmate's own fillers. Unlike `speak_phrase`
+/// it leaves the history alone: the filler is not the model's words, and a
+/// model that finds "Okay, one moment." in its past turns starts saying it
+/// itself, then imitating the tool output that followed it, instead of
+/// calling the tool.
+fn speak_filler(
+  tx_ui: &Sender<String>,
+  tts_tx: &Sender<(String, u64, String)>,
+  tts_done_rx: &Receiver<u64>,
+  text: &str,
+  my_interrupt: u64,
+  voice: &str,
+) {
+  let _ = tx_ui.send(format!("stream|\x1b[90m{}\x1b[0m", text));
+  let _ = tx_ui.send("line|".to_string());
+  let _ = tts_tx.send((text.to_string(), my_interrupt, voice.to_string()));
+  let _ = tts_done_rx.recv();
 }
 
 /// Generic spoken announcement used right before executing tool calls when
