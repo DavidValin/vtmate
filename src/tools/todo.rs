@@ -109,6 +109,14 @@ impl TodoStatus {
     }
   }
 
+  fn as_str(&self) -> &'static str {
+    match self {
+      TodoStatus::Pending => "pending",
+      TodoStatus::InProgress => "in_progress",
+      TodoStatus::Done => "done",
+    }
+  }
+
   fn parse(s: &str) -> Result<Self, String> {
     match s {
       "pending" => Ok(TodoStatus::Pending),
@@ -251,6 +259,8 @@ fn value_as_array(v: &Value) -> Option<Vec<Value>> {
     Value::Array(arr) => Some(arr.clone()),
     Value::String(s) => serde_json::from_str::<Vec<Value>>(s)
       .or_else(|_| serde_json::from_str::<Vec<Value>>(&normalize_quote_chars(s)))
+      // last resort: a Python-style list, `['a', 'b']` (seen from llama3.2)
+      .or_else(|_| serde_json::from_str::<Vec<Value>>(&s.replace('\'', "\"")))
       .ok(),
     _ => None,
   }
@@ -487,7 +497,28 @@ impl Tool for TodoUpdateTool {
     &self,
     tool_call_args: &Value,
   ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    let operations_val = get_array(tool_call_args, "operations")?;
+    let operations_val = match get_array(tool_call_args, "operations") {
+      Ok(ops) => ops,
+      // Shorthand a model reaches for instead of operations: `tasks` (or
+      // `subtasks`) to add, under the task at `path` when given, else at the
+      // top level - the same as one `add` operation per item.
+      Err(no_operations) => {
+        let items = get_array(tool_call_args, "tasks")
+          .or_else(|_| get_array(tool_call_args, "subtasks"))
+          .map_err(|_| no_operations)?;
+        let path = match tool_call_args.get("path") {
+          Some(_) => parse_path(tool_call_args)?,
+          None => Vec::new(),
+        };
+        items
+          .iter()
+          .map(|item| {
+            let task = parse_task(item)?;
+            Ok(json!({ "op": "add", "path": path, "text": task.text, "status": task.status.as_str() }))
+          })
+          .collect::<Result<Vec<Value>, String>>()?
+      }
+    };
     let operations: Vec<Operation> = operations_val
       .into_iter()
       .map(serde_json::from_value)

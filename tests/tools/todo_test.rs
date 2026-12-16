@@ -291,3 +291,26 @@ fn no_tool_takes_a_title_except_define() {
   }
   assert_eq!(todo::TOOL_NAMES.len(), 5);
 }
+
+#[test]
+fn update_accepts_path_plus_tasks_as_a_shorthand_for_adding_subtasks() {
+  // What llama3.2 produced instead of operations: a parent path and a list
+  // of tasks, the list even Python-quoted. Each becomes an `add` under it.
+  let _lock = exclusive();
+  define(json!(["Hire an architect", "Plan the floor plan"]));
+  let out = TodoUpdateTool::new()
+    .handle(&json!({ "path": "[0]", "tasks": "['Interview three firms', 'Sign the contract']" }))
+    .unwrap();
+  assert_eq!(
+    out,
+    "Test list\na test list\n\n[ ] Hire an architect\n    [ ] Interview three firms\n    [ ] Sign the contract\n[ ] Plan the floor plan\n"
+  );
+  // without a path the tasks go to the top level; `subtasks` is a synonym
+  let out = TodoUpdateTool::new()
+    .handle(&json!({ "subtasks": [{ "text": "Secure financing", "status": "in_progress" }] }))
+    .unwrap();
+  assert!(out.ends_with("[>] Secure financing\n"), "{out}");
+  // neither operations nor tasks: the original error
+  let err = TodoUpdateTool::new().handle(&json!({ "path": [0] })).unwrap_err();
+  assert!(err.to_string().contains("'operations'"), "{err}");
+}
