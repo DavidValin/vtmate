@@ -19,6 +19,32 @@ mod util {
 mod log {
   pub fn log(_level: &str, _msg: &str) {}
 }
+// Mirrors `crate::tools::reserved_tool_names()`, which http_request.rs's
+// loader checks a definition's name against.
+mod tools {
+  pub fn reserved_tool_names() -> Vec<&'static str> {
+    vec![
+      "web_fetch",
+      "search",
+      "read_file",
+      "glob",
+      "grep",
+      "apply_patch",
+      "bash_command",
+      "remember",
+      "store_memory",
+      "forget_memory",
+      "to-do",
+      "todo_define",
+      "todo_update",
+      "todo_list",
+      "todo_get",
+      "todo_get_item",
+      "todo_set_status",
+      "todo_delete",
+    ]
+  }
+}
 
 #[path = "../../src/tools/http_request.rs"]
 mod http_request;
@@ -69,4 +95,53 @@ fn test_resolve_template_non_string_value() {
   let args = json!({"count": 7});
   let out = HttpRequestTool::resolve_template("total=PICK_FROM['count']", &args);
   assert_eq!(out, "total=7");
+}
+
+#[test]
+fn test_load_http_request_definitions_skips_reserved_tool_names() {
+  // The loader reads `$HOME/.vtmate/tools/http_requests`; point HOME at a
+  // scratch directory so the test never touches the real one.
+  let home = std::env::temp_dir().join(format!("vtmate_http_reserved_{}", std::process::id()));
+  let dir = home.join(".vtmate").join("tools").join("http_requests");
+  std::fs::create_dir_all(&dir).unwrap();
+  let previous_home = std::env::var_os("HOME");
+  unsafe { std::env::set_var("HOME", &home) };
+
+  let def_json = |name: &str| {
+    format!(
+      r#"{{
+        "tool_definition": {{ "name": "{}", "description": "d", "parameters": {{}} }},
+        "tool_http_handler": {{ "method": "GET", "url": "https://example.com" }}
+      }}"#,
+      name
+    )
+  };
+
+  // Collides with a built-in tool name (a static one, and one of the todo_*
+  // set) - both must be rejected, never shadowing the real tool.
+  std::fs::write(dir.join("reserved_bash_command.json"), def_json("bash_command")).unwrap();
+  std::fs::write(dir.join("reserved_todo_get.json"), def_json("todo_get")).unwrap();
+  let allowed_name = format!("custom_tool_{}", std::process::id());
+  std::fs::write(dir.join(format!("{}.json", allowed_name)), def_json(&allowed_name)).unwrap();
+
+  let defs = http_request::load_http_request_definitions();
+
+  match previous_home {
+    Some(value) => unsafe { std::env::set_var("HOME", value) },
+    None => unsafe { std::env::remove_var("HOME") },
+  }
+  let _ = std::fs::remove_dir_all(&home);
+
+  assert!(
+    !defs.iter().any(|d| d.tool_definition.name == "bash_command"),
+    "a built-in static tool name must not be loadable as a custom HTTP tool"
+  );
+  assert!(
+    !defs.iter().any(|d| d.tool_definition.name == "todo_get"),
+    "a built-in todo_* tool name must not be loadable as a custom HTTP tool"
+  );
+  assert!(
+    defs.iter().any(|d| d.tool_definition.name == allowed_name),
+    "a non-reserved custom tool should still load"
+  );
 }

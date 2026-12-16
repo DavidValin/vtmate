@@ -267,6 +267,26 @@ pub fn handle_key(k: &KeyEvent, ctx: &KeyCtx, st: &mut KeyLocalState) -> KeyOutc
     return KeyOutcome::Continue;
   }
 
+  // `t` toggles the live TODO popup: the most recently touched TODO list,
+  // re-read from disk while open. Read-only, so it never takes the keyboard.
+  if k.code == KeyCode::Char('t')
+    && !k.modifiers.contains(KeyModifiers::CONTROL)
+    && k.kind == KeyEventKind::Press
+    && !state.debate_modal_visible.load(Ordering::SeqCst)
+    && !state.save_modal_visible.load(Ordering::SeqCst)
+    // a `t` typed into the compose popup is text, not this shortcut
+    && !crate::compose::is_open(state)
+  {
+    if state.todo_popup_visible.load(Ordering::SeqCst) {
+      state.todo_popup_visible.store(false, Ordering::SeqCst);
+      let _ = ctx.tx_ui.send("todo_hide|".to_string());
+    } else {
+      state.todo_popup_visible.store(true, Ordering::SeqCst);
+      let _ = ctx.tx_ui.send("todo_show|".to_string());
+    }
+    return KeyOutcome::Continue;
+  }
+
   // The compose popup takes the keyboard the same way, except for the space
   // that is push-to-talk while its message field is not the one being typed in.
   if crate::compose::is_open(state) {

@@ -571,7 +571,7 @@ fn new_agent(ui: &mut SettingsUi) {
     editing: None,
     caret: draft.name.chars().count(),
     original: draft.clone(),
-    tools_text: draft.tools.join(", "),
+    tools_text: crate::tools::collapse_tool_aliases(&draft.tools).join(", "),
     tools_available: available_tools(),
     draft,
     ..Form::default()
@@ -590,7 +590,7 @@ fn edit_agent(ui: &mut SettingsUi) {
     editing: Some(ui.cursor),
     caret: agent.name.chars().count(),
     original: agent.clone(),
-    tools_text: agent.tools.join(", "),
+    tools_text: crate::tools::collapse_tool_aliases(&agent.tools).join(", "),
     tools_available: available_tools(),
     draft: agent,
     ..Form::default()
@@ -861,14 +861,11 @@ fn tools_token_at(text: &str, caret: usize) -> (usize, usize) {
   (start, end)
 }
 
-/// The entries of a `tools` text: trimmed, empty ones dropped.
+/// The entries of a `tools` text: trimmed, empty ones dropped, and the
+/// "to-do" entry expanded to the `todo_*` tools it stands for (the text keeps
+/// the alias; `draft.tools` carries the names the model is given).
 fn parse_tools_text(text: &str) -> Vec<String> {
-  text
-    .split(',')
-    .map(str::trim)
-    .filter(|t| !t.is_empty())
-    .map(str::to_string)
-    .collect()
+  crate::tools::expand_tool_aliases(text.split(','))
 }
 
 /// Tools worth offering for the entry at the caret: those not already listed
@@ -3663,6 +3660,17 @@ mod tools_field_tests {
   fn entries_are_trimmed_and_empties_dropped() {
     assert_eq!(parse_tools_text(" web_fetch, , search ,"), vec!["web_fetch", "search"]);
     assert!(parse_tools_text(" , ").is_empty());
+  }
+
+  #[test]
+  fn the_to_do_entry_expands_to_the_todo_tools_and_folds_back() {
+    let expanded = parse_tools_text("web_fetch, to-do");
+    assert_eq!(expanded[0], "web_fetch");
+    assert_eq!(&expanded[1..], &crate::tools::todo::TOOL_NAMES[..]);
+    assert_eq!(
+      crate::tools::collapse_tool_aliases(&expanded),
+      vec!["web_fetch".to_string(), "to-do".to_string()]
+    );
   }
 
   #[test]

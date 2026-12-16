@@ -1775,18 +1775,27 @@ pub fn resolve_agents_path(args: &Args) -> Result<std::path::PathBuf, Error> {
   )
 }
 
-/// Parse a comma-separated string into a Vec<String>. Empty values are filtered out.
+/// Parse a comma-separated string into a Vec<String>. Empty values are
+/// filtered out, and "to-do" expands to all seven `todo_*` tools at once -
+/// they are meant to be used as a set, so this is the one name an agent's
+/// `tools=` line needs instead of listing them out. Repeating the alias is
+/// deduplicated, keeping first-seen order; listing an individual `todo_*`
+/// name on its own is refused outright - "to-do" is the only way to enable
+/// any of them, so an agent can never end up with a partial subset.
 fn parse_tools<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
 where
   D: serde::de::Deserializer<'de>,
 {
   let s = String::deserialize(deserializer)?;
-  let tools: Vec<String> = s
-    .split(',')
-    .map(|t| t.trim().to_string())
-    .filter(|t| !t.is_empty())
-    .collect();
-  Ok(tools)
+  let entries: Vec<&str> = s.split(',').map(str::trim).filter(|t| !t.is_empty()).collect();
+  if let Some(t) = entries.iter().copied().find(|t| crate::tools::todo::TOOL_NAMES.contains(t)) {
+    return Err(serde::de::Error::custom(format!(
+      "'{}' cannot be listed on its own; use '{}' to enable the todo tools as a set",
+      t,
+      crate::tools::TODO_ALIAS
+    )));
+  }
+  Ok(crate::tools::expand_tool_aliases(entries))
 }
 
 fn bool_from_str_or_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
@@ -2366,7 +2375,11 @@ pub fn save_settings(agents_path: &std::path::Path, agents: &[AgentSettings]) ->
     ));
     // was silently dropped on save before: an agent's tools survive the popup now
     if !agent.tools.is_empty() {
-      out.push_str(&format!("tools = {}\n", agent.tools.join(", ")));
+      // the todo_* set is written as the one "to-do" entry `parse_tools` takes
+      out.push_str(&format!(
+        "tools = {}\n",
+        crate::tools::collapse_tool_aliases(&agent.tools).join(", ")
+      ));
     }
   }
 
@@ -2788,19 +2801,13 @@ fn validate_voice_speed(value: f32) -> Result<(), std::io::Error> {
 }
 
 fn validate_tools(tools: &[String]) -> Result<(), std::io::Error> {
-  // Collect valid static tool names
-  let mut valid_tools: Vec<String> = vec![
-    "web_fetch".to_string(),
-    "bash_command".to_string(),
-    "glob".to_string(),
-    "grep".to_string(),
-    "read_file".to_string(),
-    "search".to_string(),
-    "apply_patch".to_string(),
-    "store_memory".to_string(),
-    "forget_memory".to_string(),
-    "remember".to_string(),
-  ];
+  // Built-in tool names ("to-do" itself never reaches here as a real tool
+  // name - `parse_tools` expands it to the concrete todo_* names first - but
+  // it is harmless to accept it as-is).
+  let mut valid_tools: Vec<String> = crate::tools::reserved_tool_names()
+    .into_iter()
+    .map(|s| s.to_string())
+    .collect();
   // Add dynamically loaded HTTP request tool names
   for def in crate::tools::http_request::load_http_request_definitions() {
     valid_tools.push(def.tool_definition.name);

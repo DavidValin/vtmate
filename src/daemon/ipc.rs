@@ -156,6 +156,10 @@ pub struct StateView {
   pub save_modal_focus: u8,
   #[serde(default)]
   pub save_modal_folder: Option<String>,
+  /// The `t` TODO popup: open/closed (it is drawn from disk, so this is all
+  /// an attached terminal needs to mirror).
+  #[serde(default)]
+  pub todo_popup_visible: bool,
   /// The settings popup while it is open, so an attached terminal can draw
   /// it. The keys that drive it are handled by the daemon, which owns the
   /// agents file; the client only renders this copy.
@@ -208,6 +212,7 @@ impl StateView {
       save_modal_check_html: state.save_modal_check_html.load(Ordering::SeqCst),
       save_modal_focus: *state.save_modal_focus.lock().unwrap(),
       save_modal_folder: state.save_modal_folder.lock().unwrap().clone(),
+      todo_popup_visible: state.todo_popup_visible.load(Ordering::SeqCst),
       settings: {
         let settings = state.settings_ui.lock().unwrap();
         settings.open.then(|| settings.clone())
@@ -300,6 +305,9 @@ impl StateView {
       .store(self.save_modal_check_html, Ordering::SeqCst);
     *state.save_modal_focus.lock().unwrap() = self.save_modal_focus;
     *state.save_modal_folder.lock().unwrap() = self.save_modal_folder.clone();
+    state
+      .todo_popup_visible
+      .store(self.todo_popup_visible, Ordering::SeqCst);
     *state.settings_ui.lock().unwrap() = self.settings.clone().unwrap_or_default();
     *state.memory_ui.lock().unwrap() = self.memory.clone().unwrap_or_default();
     *state.compose_ui.lock().unwrap() = self.compose.clone().unwrap_or_default();

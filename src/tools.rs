@@ -15,6 +15,10 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use store_memory::StoreMemoryTool;
+use todo::{
+  TodoDefineTool, TodoDeleteTool, TodoGetItemTool, TodoGetTool, TodoListTool, TodoSetStatusTool,
+  TodoUpdateTool,
+};
 use web_fetch::WebFetchTool;
 
 // API
@@ -30,6 +34,7 @@ pub mod forget_memory;
 pub mod remember;
 pub mod search;
 pub mod store_memory;
+pub mod todo;
 pub mod web_fetch;
 
 pub trait Tool {
@@ -65,6 +70,70 @@ pub const BUILTIN_TOOL_NAMES: [&str; 10] = [
 /// manage memory explicitly while talking.
 pub const MEMORY_TOOL_NAMES: [&str; 3] = ["remember", "store_memory", "forget_memory"];
 
+/// The one name an agent's `tools` line uses for the seven `todo_*` tools:
+/// they work as a set, so the alias is the only way to enable them (see
+/// `expand_tool_aliases` and `config::parse_tools`).
+pub const TODO_ALIAS: &str = "to-do";
+
+/// Every name an agent's `tools` line may carry for a built-in: the static
+/// ones, the "to-do" alias and the `todo_*` set it stands for. Reserved so a
+/// user-defined HTTP tool (`~/.vtmate/tools/http_requests`) can never shadow
+/// one, and reused by `config::validate_tools` as the non-HTTP part of its
+/// allow-list, so the two lists cannot drift apart.
+pub fn reserved_tool_names() -> Vec<&'static str> {
+  let mut names: Vec<&'static str> = BUILTIN_TOOL_NAMES.to_vec();
+  names.push(TODO_ALIAS);
+  names.extend(todo::TOOL_NAMES);
+  names
+}
+
+/// Tool names as the agents file and the settings popup write them, turned
+/// into the names the model is given: "to-do" becomes the seven `todo_*`
+/// tools, repeats are dropped keeping first-seen order.
+pub fn expand_tool_aliases<I, S>(names: I) -> Vec<String>
+where
+  I: IntoIterator<Item = S>,
+  S: AsRef<str>,
+{
+  fn push(name: &str, out: &mut Vec<String>) {
+    if !out.iter().any(|existing| existing == name) {
+      out.push(name.to_string());
+    }
+  }
+  let mut out: Vec<String> = Vec::new();
+  for name in names {
+    let name = name.as_ref().trim();
+    if name.is_empty() {
+      continue;
+    }
+    if name == TODO_ALIAS {
+      for todo_name in todo::TOOL_NAMES {
+        push(todo_name, &mut out);
+      }
+    } else {
+      push(name, &mut out);
+    }
+  }
+  out
+}
+
+/// The reverse of `expand_tool_aliases`, for writing an agent's tools back
+/// to the file or showing them in the settings popup: the `todo_*` tools
+/// fold into one "to-do" entry, placed where the first of them was.
+pub fn collapse_tool_aliases(names: &[String]) -> Vec<String> {
+  let mut out: Vec<String> = Vec::new();
+  for name in names {
+    if todo::TOOL_NAMES.contains(&name.as_str()) {
+      if !out.iter().any(|n| n == TODO_ALIAS) {
+        out.push(TODO_ALIAS.to_string());
+      }
+    } else if !out.iter().any(|n| n == name) {
+      out.push(name.clone());
+    }
+  }
+  out
+}
+
 /// One tool an agent can be given in its `tools` setting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolInfo {
@@ -90,6 +159,11 @@ pub fn available_tools() -> Vec<ToolInfo> {
         .unwrap_or_default(),
     })
     .collect();
+  // The seven todo_* tools go in as the one "to-do" entry the file takes.
+  out.push(ToolInfo {
+    name: TODO_ALIAS.to_string(),
+    description: "Persistent TODO lists the agent defines, updates and ticks off (todo_* tools)".to_string(),
+  });
   for def in http_request::load_http_request_definitions() {
     out.push(ToolInfo {
       name: def.tool_definition.name,
@@ -112,6 +186,13 @@ fn builtin_schema(name: &str) -> Option<Result<Value, Box<dyn std::error::Error 
     "store_memory" => StoreMemoryTool::new().json_schema(),
     "forget_memory" => ForgetMemoryTool::new().json_schema(),
     "remember" => RememberTool::new().json_schema(),
+    "todo_define" => TodoDefineTool::new().json_schema(),
+    "todo_update" => TodoUpdateTool::new().json_schema(),
+    "todo_list" => TodoListTool::new().json_schema(),
+    "todo_get" => TodoGetTool::new().json_schema(),
+    "todo_get_item" => TodoGetItemTool::new().json_schema(),
+    "todo_set_status" => TodoSetStatusTool::new().json_schema(),
+    "todo_delete" => TodoDeleteTool::new().json_schema(),
     _ => return None,
   })
 }
@@ -150,6 +231,13 @@ pub fn tools_schemas(
       "store_memory" => schemas.push(StoreMemoryTool::new().json_schema()?),
       "forget_memory" => schemas.push(ForgetMemoryTool::new().json_schema()?),
       "remember" => schemas.push(RememberTool::new().json_schema()?),
+      "todo_define" => schemas.push(TodoDefineTool::new().json_schema()?),
+      "todo_update" => schemas.push(TodoUpdateTool::new().json_schema()?),
+      "todo_list" => schemas.push(TodoListTool::new().json_schema()?),
+      "todo_get" => schemas.push(TodoGetTool::new().json_schema()?),
+      "todo_get_item" => schemas.push(TodoGetItemTool::new().json_schema()?),
+      "todo_set_status" => schemas.push(TodoSetStatusTool::new().json_schema()?),
+      "todo_delete" => schemas.push(TodoDeleteTool::new().json_schema()?),
       _ => {
         if let Some(tool) = http_tool_map.get(name.as_str()) {
           schemas.push(tool.json_schema()? as Value);
@@ -273,6 +361,13 @@ fn try_handle_tool_call(
     "store_memory" => StoreMemoryTool::new().json_schema()?,
     "forget_memory" => ForgetMemoryTool::new().json_schema()?,
     "remember" => RememberTool::new().json_schema()?,
+    "todo_define" => TodoDefineTool::new().json_schema()?,
+    "todo_update" => TodoUpdateTool::new().json_schema()?,
+    "todo_list" => TodoListTool::new().json_schema()?,
+    "todo_get" => TodoGetTool::new().json_schema()?,
+    "todo_get_item" => TodoGetItemTool::new().json_schema()?,
+    "todo_set_status" => TodoSetStatusTool::new().json_schema()?,
+    "todo_delete" => TodoDeleteTool::new().json_schema()?,
     _ => {
       let http_tools = load_http_tools();
       let tool = http_tools
@@ -297,6 +392,13 @@ fn try_handle_tool_call(
     "store_memory" => StoreMemoryTool::new().handle(args),
     "forget_memory" => ForgetMemoryTool::new().handle(args),
     "remember" => RememberTool::new().handle(args),
+    "todo_define" => TodoDefineTool::new().handle(args),
+    "todo_update" => TodoUpdateTool::new().handle(args),
+    "todo_list" => TodoListTool::new().handle(args),
+    "todo_get" => TodoGetTool::new().handle(args),
+    "todo_get_item" => TodoGetItemTool::new().handle(args),
+    "todo_set_status" => TodoSetStatusTool::new().handle(args),
+    "todo_delete" => TodoDeleteTool::new().handle(args),
     _ => {
       let http_tools = load_http_tools();
       let tool = http_tools
