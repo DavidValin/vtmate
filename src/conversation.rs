@@ -730,8 +730,8 @@ pub fn conversation_thread(
             return;
           }
           // Short-lived lock: the guard is dropped at the end of this statement.
-          let phrase = speaker_arc_cloned_for_closure.lock().unwrap().push_text(piece);
-          if let Some(phrase) = phrase {
+          let phrases = speaker_arc_cloned_for_closure.lock().unwrap().push_text(piece);
+          for phrase in phrases {
             if !first_phrase_logged {
               let elapsed_ms = crate::util::now_ms(&START_INSTANT) - speech_end_ms;
               crate::log::log("info", &format!("Time from speech end to first phrase playback: {:.2?}", elapsed_ms));
@@ -1063,11 +1063,23 @@ impl PhraseSpeaker {
   fn new() -> Self {
     Self { buf: String::new(), in_code: false }
   }
-  fn push_text(&mut self, s: &str) -> Option<SpokenPhrase> {
+  /// Phrases completed by `s`: one per line ended in the buffer so far, plus
+  /// the remainder when it ends a sentence. Whatever follows the last newline
+  /// stays buffered - a chunk such as ":\n\n1" (several tokens at once, as a
+  /// server buffering for tool calls sends them) must not glue the "1" of a
+  /// list marker onto the line before it.
+  fn push_text(&mut self, s: &str) -> Vec<SpokenPhrase> {
     self.buf.push_str(s);
-    // cap phrases by new lines or dots
-    let trigger = self.buf.contains('\n') || ends_sentence(&self.buf);
-    if trigger { self.flush() } else { None }
+    let mut out = Vec::new();
+    while let Some(nl) = self.buf.find('\n') {
+      let rest = self.buf.split_off(nl + 1);
+      out.extend(self.flush());
+      self.buf = rest;
+    }
+    if ends_sentence(&self.buf) {
+      out.extend(self.flush());
+    }
+    out
   }
   fn flush(&mut self) -> Option<SpokenPhrase> {
     let text = self.buf.trim_end().to_string();
@@ -1449,7 +1461,7 @@ fn react_loop_inner(
         if held {
           return;
         }
-        let phrase = {
+        let phrases = {
           let mut speaker = speaker_arc.lock().unwrap();
           if release_all {
             let all = reply_accum.lock().unwrap().clone();
@@ -1458,7 +1470,7 @@ fn react_loop_inner(
             speaker.push_text(piece)
           }
         };
-        if let Some(ref phrase) = phrase {
+        for phrase in &phrases {
           speak_phrase(
             &tx_ui,
             &tts_tx,
@@ -1531,7 +1543,9 @@ fn react_loop_inner(
 
     // A reply held back as a possible text-form tool call: either it is one,
     // and joins the tool calls instead of ever reaching the screen or the
-    // speaker, or it was prose after all and is released now.
+    // speaker; or it tried to be one and is answered as a failed call below
+    // (`malformed_attempt`); or it was prose after all and is released now.
+    let mut malformed_attempt: Option<(String, String)> = None;
     if hold_json {
       let held: Option<String> = {
         let acc = reply_accum.lock().unwrap();
@@ -1548,9 +1562,18 @@ fn react_loop_inner(
             tool_calls.extend(calls);
             reply_accum.lock().unwrap().clear();
           }
+          None if text_tool_call_attempt(&held, available_tools).is_some() => {
+            let tool = text_tool_call_attempt(&held, available_tools).unwrap_or_default();
+            crate::log::log(
+              "debug",
+              &format!("react_loop: malformed text-form call to {}: {}", tool, held),
+            );
+            malformed_attempt = Some((tool, held));
+            reply_accum.lock().unwrap().clear();
+          }
           None => {
             let mut speaker = speaker_arc.lock().unwrap();
-            if let Some(phrase) = speaker.push_text(&held) {
+            for phrase in speaker.push_text(&held) {
               speak_phrase(
                 tx_ui,
                 tts_tx,
@@ -1606,6 +1629,34 @@ fn react_loop_inner(
         tool_calls.len()
       ),
     );
+
+    // The model tried to call a tool by writing JSON into its reply and got the
+    // JSON wrong: nothing to run, nothing to say. Hand it back as the failed
+    // call it was, so the model retries through the tool-call channel (or
+    // answers in words) instead of the user hearing JSON read aloud.
+    if let Some((tool, raw)) = malformed_attempt.take() {
+      let _ = tx_ui.send(format!(
+        "line|\n\x1b[41m\x1b[97m {} \x1b[0m \x1b[90mmalformed tool call in the reply text, asking the model to retry\x1b[0m",
+        tool
+      ));
+      let _ = tx_ui.send("line|".to_string());
+      react_messages.push(ChatMessage {
+        role: "assistant".to_string(),
+        content: raw,
+        agent_name: Some(assistant_name_for_closure.clone()),
+        ..Default::default()
+      });
+      react_messages.push(ChatMessage {
+        role: "user".to_string(),
+        content: format!(
+          "That was not a valid tool call: the JSON is malformed. Call the tool `{}` again through the tool-calling interface with valid arguments, or reply in plain words. Never write tool calls as text.",
+          tool
+        ),
+        agent_name: None,
+        ..Default::default()
+      });
+      continue;
+    }
 
     // No tool calls: LLM produced reasoning text
     // ----------------------------------------------------------
@@ -2009,12 +2060,12 @@ fn handle_reply(
       if let Ok(mut acc) = reply_accum.lock() {
         acc.push_str(piece);
       }
-      // Buffer via speaker and get phrase (if delimiter reached)
-      let phrase = {
+      // Buffer via speaker and get the phrases completed by this piece
+      let phrases = {
         let mut speaker = speaker_arc.lock().unwrap();
         speaker.push_text(piece)
       };
-      if let Some(ref phrase) = phrase {
+      for phrase in &phrases {
         let _ = tx_ui.send(format!("stream|{}", phrase.text));
         let _ = tx_ui.send("line|".to_string());
         // TTS (source code inside ``` is never spoken)
@@ -2261,6 +2312,22 @@ pub(crate) fn tool_calls_from_text(
     }));
   }
   Some(calls)
+}
+
+/// The tool a text-form call was aiming at when `tool_calls_from_text`
+/// could not parse it: the reply opens like JSON and names one of
+/// `available_tools` under a `"name"` key, but the JSON is broken (a small
+/// model dropping a `":`, say). Such a reply is a failed call to answer with
+/// an error, not prose to read aloud.
+fn text_tool_call_attempt(reply: &str, available_tools: &[String]) -> Option<String> {
+  let text = reply.trim_start();
+  if !(text.starts_with('{') || text.starts_with('[')) || !text.contains("\"name\"") {
+    return None;
+  }
+  available_tools
+    .iter()
+    .find(|tool| text.contains(&format!("\"{}\"", tool)))
+    .cloned()
 }
 
 /// Whether `reply`, as far as it has streamed, may still turn out to be a
@@ -2812,11 +2879,38 @@ mod phrase_speaker_tests {
   #[test]
   fn a_numbered_list_item_streams_as_one_phrase_not_split_at_its_marker() {
     let mut speaker = PhraseSpeaker::new();
-    assert!(speaker.push_text("1").is_none());
-    assert!(speaker.push_text(".").is_none());
-    assert!(speaker.push_text(" first line here").is_none());
-    let phrase = speaker.push_text(".").expect("sentence period flushes");
-    assert_eq!(phrase.text, "1. first line here.");
+    assert!(speaker.push_text("1").is_empty());
+    assert!(speaker.push_text(".").is_empty());
+    assert!(speaker.push_text(" first line here").is_empty());
+    let phrases = speaker.push_text(".");
+    assert_eq!(phrases.len(), 1, "sentence period flushes");
+    assert_eq!(phrases[0].text, "1. first line here.");
+  }
+
+  #[test]
+  fn text_after_a_newline_in_the_same_chunk_stays_buffered() {
+    // Several tokens in one chunk, the way a server buffering for tool calls
+    // delivers them: the "1" belongs to the next line, not to this one.
+    let mut speaker = PhraseSpeaker::new();
+    let phrases = speaker.push_text("Here is the plan:\n\n1");
+    assert_eq!(phrases.len(), 1);
+    assert_eq!(phrases[0].text, "Here is the plan:");
+    assert!(speaker.push_text(". Hire an architect").is_empty());
+    let phrases = speaker.push_text("\n2");
+    assert_eq!(phrases.len(), 1);
+    assert_eq!(phrases[0].text, "1. Hire an architect");
+    assert!(speaker.push_text(". Get permits").is_empty());
+    let last = speaker.flush().expect("remainder flushes at the end");
+    assert_eq!(last.text, "2. Get permits");
+  }
+
+  #[test]
+  fn several_lines_in_one_chunk_become_one_phrase_each() {
+    let mut speaker = PhraseSpeaker::new();
+    let phrases = speaker.push_text("- milk\n- eggs\n\n- bread\nDone.");
+    let texts: Vec<&str> = phrases.iter().map(|p| p.text.as_str()).collect();
+    assert_eq!(texts, vec!["- milk", "- eggs", "- bread", "Done."]);
+    assert!(speaker.flush().is_none());
   }
 }
 
@@ -2922,5 +3016,25 @@ mod text_tool_call_tests {
     assert!(may_be_text_tool_call("[{"));
     assert!(!may_be_text_tool_call("Okay, {let me"));
     assert!(!may_be_text_tool_call("Sure"));
+  }
+}
+
+#[cfg(test)]
+mod malformed_text_tool_call_tests {
+  use super::*;
+
+  #[test]
+  fn broken_json_aimed_at_a_known_tool_is_an_attempt_not_prose() {
+    let tools: Vec<String> = crate::tools::todo::TOOL_NAMES.iter().map(|s| s.to_string()).collect();
+    // the `":` after "parameters" is missing - what a 3B model produced
+    let broken = r#"{"name":"todo_define","parameters{"title":"Building a House","tasks":[]}}"#;
+    assert!(tool_calls_from_text(broken, &tools).is_none());
+    assert_eq!(text_tool_call_attempt(broken, &tools).as_deref(), Some("todo_define"));
+    // valid JSON is not an "attempt", it is a call
+    assert!(tool_calls_from_text(r#"{"name":"todo_list","parameters":{}}"#, &tools).is_some());
+    // prose, or JSON about something else, is neither
+    assert!(text_tool_call_attempt("Here is the plan: {step one}", &tools).is_none());
+    assert!(text_tool_call_attempt(r#"{"title":"todo_define is a tool"}"#, &tools).is_none());
+    assert!(text_tool_call_attempt(r#"{"name":"search","parameters{"#, &tools).is_none());
   }
 }
