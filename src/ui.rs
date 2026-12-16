@@ -2486,14 +2486,14 @@ fn read_export_files(name: &str) -> Vec<String> {
   files
 }
 
-/// Renders the `t` popup: the most recently touched TODO list, read fresh
+/// Renders the `t` popup: the TODO list, read fresh
 /// from disk on every call (there is no in-memory copy to go stale - see
 /// `crate::tools::todo`). Read-only, so unlike the debate/save/settings
 /// popups it does not take over the keyboard.
 fn render_todo_popup<W: Write>(out: &mut W, buffer: &[String]) {
-  let doc_text = match crate::tools::todo::most_recent_doc() {
+  let doc_text = match crate::tools::todo::current_doc() {
     Some(doc) => crate::tools::todo::render(&doc),
-    None => "No TODO lists yet.\n".to_string(),
+    None => "No TODO defined yet.\n".to_string(),
   };
   let lines: Vec<&str> = doc_text.lines().collect();
 

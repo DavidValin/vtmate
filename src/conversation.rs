@@ -1875,25 +1875,19 @@ fn augment_system_prompt(
             .push_str("        - remember: retrieve relevant memories based on a query\n");
         }
         "todo_define" => {
-          system_prompt.push_str("        - todo_define: create a new named TODO list (title, description, initial tasks with optional nested subtasks)\n");
+          system_prompt.push_str("        - todo_define: define the TODO list (title, description, initial tasks with optional nested subtasks); there is only one list and this replaces it\n");
         }
         "todo_update" => {
-          system_prompt.push_str("        - todo_update: apply add/edit/remove/reorder operations to a named TODO's tasks, addressed by a 0-based path array (e.g. [1, 0] = subtask 0 of top-level task 1); applied atomically\n");
-        }
-        "todo_list" => {
-          system_prompt.push_str("        - todo_list: list every persisted TODO (title, description, progress) to discover and resume in-progress work\n");
+          system_prompt.push_str("        - todo_update: apply add/edit/remove/reorder operations to the TODO list's tasks, addressed by a 0-based path array (e.g. [1, 0] = subtask 0 of top-level task 1); applied atomically\n");
         }
         "todo_get" => {
-          system_prompt.push_str("        - todo_get: read the full contents of a named TODO\n");
-        }
-        "todo_get_item" => {
-          system_prompt.push_str("        - todo_get_item: read one task (and its subtasks) from a named TODO by path\n");
+          system_prompt.push_str("        - todo_get: read the TODO list with its progress\n");
         }
         "todo_set_status" => {
-          system_prompt.push_str("        - todo_set_status: set one task's status ('pending', 'in_progress', or 'done') in a named TODO\n");
+          system_prompt.push_str("        - todo_set_status: set one task's status ('pending', 'in_progress', or 'done') in the TODO list\n");
         }
         "todo_delete" => {
-          system_prompt.push_str("        - todo_delete: delete a named TODO entirely\n");
+          system_prompt.push_str("        - todo_delete: delete the TODO list\n");
         }
         _ => {}
       }
@@ -1944,7 +1938,7 @@ fn augment_system_prompt(
     }
     system_prompt.push_str("        - Only call the tools listed above. If something would need a tool you do not have, say so plainly instead of announcing or pretending to use one.\n");
     if available_tools.iter().any(|t| crate::tools::todo::TOOL_NAMES.contains(&t.as_str())) {
-      system_prompt.push_str("        - TODOs persist across restarts. Call todo_list at the start of work that might already be tracked, to find and resume an in-progress TODO instead of redefining it.\n");
+      system_prompt.push_str("        - There is one TODO list and it persists across restarts. Call todo_get at the start of work that might already be tracked and continue it with todo_update and todo_set_status; todo_define replaces the whole list, so use it only for new work. Add subtasks with todo_update (op add, path of the parent task).\n");
     }
     system_prompt.push_str("        - Before calling a tool, say a brief phrase (3-6 words) in the same language as the rest of your reply, announcing what you're about to do (for example: Let me check that file), as normal reply text without quotes, not inside the tool call itself.\n");
     system_prompt.push_str("        - If a tool call fails or its result doesn't actually help, briefly say so (in the same language) before trying a different approach, instead of silently retrying.\n");
@@ -2992,10 +2986,10 @@ mod text_tool_call_tests {
 
   #[test]
   fn arrays_and_openai_shaped_objects_are_accepted_too() {
-    let reply = r#"[{"function":{"name":"todo_list","arguments":"{}"}}, {"name":"todo_get","arguments":{"title":"x"}}]"#;
+    let reply = r#"[{"function":{"name":"todo_delete","arguments":"{}"}}, {"name":"todo_get","arguments":{"title":"x"}}]"#;
     let calls = tool_calls_from_text(reply, &tools()).expect("two tool calls");
     assert_eq!(calls.len(), 2);
-    assert_eq!(normalize_tool_call(&calls[0], 1, 0).name, "todo_list");
+    assert_eq!(normalize_tool_call(&calls[0], 1, 0).name, "todo_delete");
     assert_eq!(normalize_tool_call(&calls[1], 1, 1).arguments["title"], "x");
   }
 
@@ -3003,7 +2997,7 @@ mod text_tool_call_tests {
   fn prose_unknown_tools_and_broken_json_stay_text() {
     assert!(tool_calls_from_text("Sure, here is the plan.", &tools()).is_none());
     assert!(tool_calls_from_text(r#"{"name":"search","parameters":{}}"#, &tools()).is_none());
-    assert!(tool_calls_from_text(r#"{"name":"todo_list","parameters":"#, &tools()).is_none());
+    assert!(tool_calls_from_text(r#"{"name":"todo_delete","parameters":"#, &tools()).is_none());
     assert!(tool_calls_from_text(r#"{"title":"no name here"}"#, &tools()).is_none());
     assert!(tool_calls_from_text("[]", &tools()).is_none());
   }
@@ -3031,7 +3025,7 @@ mod malformed_text_tool_call_tests {
     assert!(tool_calls_from_text(broken, &tools).is_none());
     assert_eq!(text_tool_call_attempt(broken, &tools).as_deref(), Some("todo_define"));
     // valid JSON is not an "attempt", it is a call
-    assert!(tool_calls_from_text(r#"{"name":"todo_list","parameters":{}}"#, &tools).is_some());
+    assert!(tool_calls_from_text(r#"{"name":"todo_delete","parameters":{}}"#, &tools).is_some());
     // prose, or JSON about something else, is neither
     assert!(text_tool_call_attempt("Here is the plan: {step one}", &tools).is_none());
     assert!(text_tool_call_attempt(r#"{"title":"todo_define is a tool"}"#, &tools).is_none());

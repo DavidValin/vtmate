@@ -15,10 +15,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use store_memory::StoreMemoryTool;
-use todo::{
-  TodoDefineTool, TodoDeleteTool, TodoGetItemTool, TodoGetTool, TodoListTool, TodoSetStatusTool,
-  TodoUpdateTool,
-};
+use todo::{TodoDefineTool, TodoDeleteTool, TodoGetTool, TodoSetStatusTool, TodoUpdateTool};
 use web_fetch::WebFetchTool;
 
 // API
@@ -188,9 +185,7 @@ fn builtin_schema(name: &str) -> Option<Result<Value, Box<dyn std::error::Error 
     "remember" => RememberTool::new().json_schema(),
     "todo_define" => TodoDefineTool::new().json_schema(),
     "todo_update" => TodoUpdateTool::new().json_schema(),
-    "todo_list" => TodoListTool::new().json_schema(),
     "todo_get" => TodoGetTool::new().json_schema(),
-    "todo_get_item" => TodoGetItemTool::new().json_schema(),
     "todo_set_status" => TodoSetStatusTool::new().json_schema(),
     "todo_delete" => TodoDeleteTool::new().json_schema(),
     _ => return None,
@@ -233,9 +228,7 @@ pub fn tools_schemas(
       "remember" => schemas.push(RememberTool::new().json_schema()?),
       "todo_define" => schemas.push(TodoDefineTool::new().json_schema()?),
       "todo_update" => schemas.push(TodoUpdateTool::new().json_schema()?),
-      "todo_list" => schemas.push(TodoListTool::new().json_schema()?),
       "todo_get" => schemas.push(TodoGetTool::new().json_schema()?),
-      "todo_get_item" => schemas.push(TodoGetItemTool::new().json_schema()?),
       "todo_set_status" => schemas.push(TodoSetStatusTool::new().json_schema()?),
       "todo_delete" => schemas.push(TodoDeleteTool::new().json_schema()?),
       _ => {
@@ -363,9 +356,7 @@ fn try_handle_tool_call(
     "remember" => RememberTool::new().json_schema()?,
     "todo_define" => TodoDefineTool::new().json_schema()?,
     "todo_update" => TodoUpdateTool::new().json_schema()?,
-    "todo_list" => TodoListTool::new().json_schema()?,
     "todo_get" => TodoGetTool::new().json_schema()?,
-    "todo_get_item" => TodoGetItemTool::new().json_schema()?,
     "todo_set_status" => TodoSetStatusTool::new().json_schema()?,
     "todo_delete" => TodoDeleteTool::new().json_schema()?,
     _ => {
@@ -394,9 +385,7 @@ fn try_handle_tool_call(
     "remember" => RememberTool::new().handle(args),
     "todo_define" => TodoDefineTool::new().handle(args),
     "todo_update" => TodoUpdateTool::new().handle(args),
-    "todo_list" => TodoListTool::new().handle(args),
     "todo_get" => TodoGetTool::new().handle(args),
-    "todo_get_item" => TodoGetItemTool::new().handle(args),
     "todo_set_status" => TodoSetStatusTool::new().handle(args),
     "todo_delete" => TodoDeleteTool::new().handle(args),
     _ => {

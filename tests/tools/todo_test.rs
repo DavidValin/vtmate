@@ -10,71 +10,67 @@ pub trait Tool {
   fn json_schema(&self) -> Result<Value, Box<dyn std::error::Error + Send + Sync>>;
 }
 
-// `todo.rs` resolves its storage directory through `crate::util::get_user_home_path()`;
-// pointing it at /tmp keeps this test binary off the real ~/.vtmate.
+// `todo.rs` resolves its storage file through `crate::util::get_user_home_path()`;
+// pointing it at a scratch directory keeps this test binary off the real ~/.vtmate.
 mod util {
   pub fn get_user_home_path() -> Option<std::path::PathBuf> {
-    Some(std::path::PathBuf::from("/tmp"))
+    Some(std::env::temp_dir().join(format!("vtmate_todo_test_{}", std::process::id())))
   }
 }
 
 #[path = "../../src/tools/todo.rs"]
 mod todo;
 
-use self::todo::{
-  TodoDefineTool, TodoDeleteTool, TodoGetItemTool, TodoGetTool, TodoListTool, TodoSetStatusTool,
-  TodoUpdateTool,
-};
+use self::todo::{TodoDefineTool, TodoDeleteTool, TodoGetTool, TodoSetStatusTool, TodoUpdateTool};
 use serde_json::json;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
-static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
+/// There is one TODO list on disk, so the tests take turns: each starts by
+/// defining the list it needs (which replaces whatever the previous test
+/// left) and holds this lock until it is done.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
-/// A unique title per test (and a cleanup guard for its file), so tests can
-/// run in parallel without a shared lock and don't leak into `todo_list`.
-struct TestTodo {
-  title: String,
+fn exclusive() -> MutexGuard<'static, ()> {
+  ONE_AT_A_TIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-impl TestTodo {
-  fn new(prefix: &str) -> Self {
-    let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-    TestTodo {
-      title: format!("{} {} {}", prefix, std::process::id(), n),
-    }
-  }
-}
-
-impl Drop for TestTodo {
-  fn drop(&mut self) {
-    let _ = TodoDeleteTool::new().handle(&json!({ "title": self.title }));
-  }
+fn define(tasks: Value) -> String {
+  TodoDefineTool::new()
+    .handle(&json!({ "title": "Test list", "description": "a test list", "tasks": tasks }))
+    .unwrap()
 }
 
 #[test]
 fn define_then_get_round_trips() {
-  let t = TestTodo::new("round-trip");
-  let out = TodoDefineTool::new()
-    .handle(&json!({
-      "title": t.title,
-      "description": "a test list",
-      "tasks": [
-        { "text": "first" },
-        { "text": "second", "status": "in_progress", "subtasks": [
-          { "text": "nested" }
-        ] }
-      ]
-    }))
-    .unwrap();
-  assert!(out.contains(&t.title));
+  let _lock = exclusive();
+  let out = define(json!([
+    { "text": "first" },
+    { "text": "second", "status": "in_progress", "subtasks": [
+      { "text": "nested" }
+    ] }
+  ]));
+  assert!(out.starts_with("Test list\na test list\n"), "{out}");
   assert!(out.contains("[ ] first"));
   assert!(out.contains("[>] second"));
   assert!(out.contains("    [ ] nested"));
 
-  let got = TodoGetTool::new()
-    .handle(&json!({ "title": t.title }))
+  let got = TodoGetTool::new().handle(&json!({})).unwrap();
+  assert!(got.starts_with(&out), "todo_get starts with the same rendering:\n{got}");
+  assert!(got.contains("0/2 done, 1 in progress, 1 pending"), "{got}");
+}
+
+#[test]
+fn define_replaces_the_previous_list() {
+  let _lock = exclusive();
+  define(json!(["old task"]));
+  let out = TodoDefineTool::new()
+    .handle(&json!({ "title": "Another", "description": "d2", "tasks": ["new task"] }))
     .unwrap();
-  assert_eq!(got, out);
+  assert!(out.contains("[ ] new task"));
+  assert!(!out.contains("old task"));
+  let got = TodoGetTool::new().handle(&json!({})).unwrap();
+  assert!(got.starts_with("Another\nd2\n"), "{got}");
+  assert!(!got.contains("old task"));
 }
 
 #[test]
@@ -82,14 +78,10 @@ fn define_accepts_a_stringified_tasks_array() {
   // Reproduces a real failure: a local model emitted `"tasks"` as a
   // JSON-encoded string instead of a real array (with `"status": null`,
   // which must still default to pending).
-  let t = TestTodo::new("stringified-tasks");
-  let out = TodoDefineTool::new()
-    .handle(&json!({
-      "title": t.title,
-      "description": "To make plan bread",
-      "tasks": "[{\"text\": \"Acquire ingredients\", \"status\": null}, {\"text\": \"Mix dough\", \"status\": null}, {\"text\": \"Bake bread\", \"status\": null}]"
-    }))
-    .unwrap();
+  let _lock = exclusive();
+  let out = define(json!(
+    "[{\"text\": \"Acquire ingredients\", \"status\": null}, {\"text\": \"Mix dough\", \"status\": null}, {\"text\": \"Bake bread\", \"status\": null}]"
+  ));
   assert!(out.contains("[ ] Acquire ingredients"));
   assert!(out.contains("[ ] Mix dough"));
   assert!(out.contains("[ ] Bake bread"));
@@ -99,14 +91,8 @@ fn define_accepts_a_stringified_tasks_array() {
 fn define_accepts_bare_string_tasks() {
   // Reproduces a real failure: a local model sent "tasks" as an array of
   // plain strings instead of objects with a "text" field.
-  let t = TestTodo::new("bare-string-tasks");
-  let out = TodoDefineTool::new()
-    .handle(&json!({
-      "title": t.title,
-      "description": "Learn how to make delicious homemade bread.",
-      "tasks": ["Gather ingredients", "Mix dough", "Knead and rest dough", "Shape and bake"]
-    }))
-    .unwrap();
+  let _lock = exclusive();
+  let out = define(json!(["Gather ingredients", "Mix dough", "Knead and rest dough", "Shape and bake"]));
   assert!(out.contains("[ ] Gather ingredients"));
   assert!(out.contains("[ ] Mix dough"));
   assert!(out.contains("[ ] Knead and rest dough"));
@@ -117,14 +103,8 @@ fn define_accepts_bare_string_tasks() {
 fn define_accepts_a_stringified_array_of_bare_string_tasks() {
   // The two model quirks combined: "tasks" stringified AND each item a bare
   // string rather than an object.
-  let t = TestTodo::new("stringified-bare-tasks");
-  let out = TodoDefineTool::new()
-    .handle(&json!({
-      "title": t.title,
-      "description": "d",
-      "tasks": "[\"Prepare ingredients\", \"Mix dough\", \"Bake bread\"]"
-    }))
-    .unwrap();
+  let _lock = exclusive();
+  let out = define(json!("[\"Prepare ingredients\", \"Mix dough\", \"Bake bread\"]"));
   assert!(out.contains("[ ] Prepare ingredients"));
   assert!(out.contains("[ ] Mix dough"));
   assert!(out.contains("[ ] Bake bread"));
@@ -132,16 +112,8 @@ fn define_accepts_a_stringified_array_of_bare_string_tasks() {
 
 #[test]
 fn define_accepts_a_stringified_subtasks_array() {
-  let t = TestTodo::new("stringified-subtasks");
-  let out = TodoDefineTool::new()
-    .handle(&json!({
-      "title": t.title,
-      "description": "d",
-      "tasks": [
-        { "text": "parent", "subtasks": "[{\"text\": \"child\"}]" }
-      ]
-    }))
-    .unwrap();
+  let _lock = exclusive();
+  let out = define(json!([{ "text": "parent", "subtasks": "[{\"text\": \"child\"}]" }]));
   assert!(out.contains("    [ ] child"));
 }
 
@@ -150,14 +122,10 @@ fn define_accepts_stringified_tasks_with_stray_guillemets() {
   // Reproduces a real failure: a local model mixed guillemets (« ») in for
   // straight double quotes partway through an otherwise normal stringified
   // array, e.g. `\"Plan interior design\", «Define room layout»`.
-  let t = TestTodo::new("guillemet-tasks");
-  let out = TodoDefineTool::new()
-    .handle(&json!({
-      "title": t.title,
-      "description": "An extensive list for building a house",
-      "tasks": "[\"Define floor plan\", \"Plan interior design\", «Define room layout», «Create architectural drawings\", «Obtain necessary permits\"]"
-    }))
-    .unwrap();
+  let _lock = exclusive();
+  let out = define(json!(
+    "[\"Define floor plan\", \"Plan interior design\", «Define room layout», «Create architectural drawings\", «Obtain necessary permits\"]"
+  ));
   assert!(out.contains("[ ] Define floor plan"));
   assert!(out.contains("[ ] Plan interior design"));
   assert!(out.contains("[ ] Define room layout"));
@@ -167,170 +135,102 @@ fn define_accepts_stringified_tasks_with_stray_guillemets() {
 
 #[test]
 fn define_rejects_malformed_stringified_tasks_with_a_clear_error() {
-  let t = TestTodo::new("malformed-tasks");
+  let _lock = exclusive();
   let err = TodoDefineTool::new()
-    .handle(&json!({
-      "title": t.title,
-      "description": "d",
-      "tasks": "not valid json at all"
-    }))
+    .handle(&json!({ "title": "t", "description": "d", "tasks": "not valid json at all" }))
     .unwrap_err();
-  assert!(
-    err.to_string().contains("'tasks' must be an array"),
-    "{}",
-    err
-  );
+  assert!(err.to_string().contains("'tasks' must be an array"), "{}", err);
 }
 
 #[test]
 fn update_accepts_a_stringified_operations_array() {
-  let t = TestTodo::new("stringified-operations");
-  TodoDefineTool::new()
-    .handle(&json!({ "title": t.title, "description": "d", "tasks": [] }))
-    .unwrap();
+  let _lock = exclusive();
+  define(json!([]));
   let out = TodoUpdateTool::new()
-    .handle(&json!({
-      "title": t.title,
-      "operations": "[{\"op\": \"add\", \"path\": [], \"text\": \"one\"}]"
-    }))
+    .handle(&json!({ "operations": "[{\"op\": \"add\", \"path\": [], \"text\": \"one\"}]" }))
     .unwrap();
   assert!(out.contains("[ ] one"));
 }
 
 #[test]
 fn update_accepts_a_stringified_path_within_an_operation() {
-  let t = TestTodo::new("stringified-op-path");
-  TodoDefineTool::new()
-    .handle(&json!({ "title": t.title, "description": "d", "tasks": [ { "text": "top" } ] }))
-    .unwrap();
+  let _lock = exclusive();
+  define(json!([{ "text": "top" }]));
   let out = TodoUpdateTool::new()
-    .handle(&json!({
-      "title": t.title,
-      "operations": [ { "op": "add", "path": "[0]", "text": "sub" } ]
-    }))
+    .handle(&json!({ "operations": [ { "op": "add", "path": "[0]", "text": "sub" } ] }))
     .unwrap();
   assert!(out.contains("    [ ] sub"));
 }
 
 #[test]
-fn get_item_accepts_a_stringified_path() {
-  let t = TestTodo::new("stringified-get-item-path");
-  TodoDefineTool::new()
-    .handle(&json!({ "title": t.title, "description": "d", "tasks": [ { "text": "only" } ] }))
+fn update_adds_subtasks_under_an_existing_task() {
+  // What the agent does after defining a plan: add subtasks to task 0 -
+  // they must show up indented under it, in the same single list.
+  let _lock = exclusive();
+  define(json!(["Plan the layout", "Hire contractors"]));
+  let out = TodoUpdateTool::new()
+    .handle(&json!({ "operations": [
+      { "op": "add", "path": [0], "text": "Sketch rooms" },
+      { "op": "add", "path": [0], "text": "Pick materials" }
+    ] }))
     .unwrap();
-  let out = TodoGetItemTool::new()
-    .handle(&json!({ "title": t.title, "path": "[0]" }))
-    .unwrap();
-  assert_eq!(out, "[ ] only\n");
-}
-
-#[test]
-fn define_rejects_duplicate_title() {
-  let t = TestTodo::new("dup");
-  TodoDefineTool::new()
-    .handle(&json!({ "title": t.title, "description": "d", "tasks": [] }))
-    .unwrap();
-  let err = TodoDefineTool::new()
-    .handle(&json!({ "title": t.title, "description": "d2", "tasks": [] }))
-    .unwrap_err();
-  assert!(err.to_string().contains("already exists"));
-}
-
-#[test]
-fn get_item_returns_nested_subtask() {
-  let t = TestTodo::new("get-item");
-  TodoDefineTool::new()
-    .handle(&json!({
-      "title": t.title,
-      "description": "d",
-      "tasks": [
-        { "text": "top" },
-        { "text": "parent", "subtasks": [ { "text": "child", "status": "done" } ] }
-      ]
-    }))
-    .unwrap();
-
-  let out = TodoGetItemTool::new()
-    .handle(&json!({ "title": t.title, "path": [1, 0] }))
-    .unwrap();
-  assert_eq!(out, "[x] child\n");
-}
-
-#[test]
-fn get_item_missing_path_errors() {
-  let t = TestTodo::new("get-item-missing");
-  TodoDefineTool::new()
-    .handle(&json!({ "title": t.title, "description": "d", "tasks": [ { "text": "only" } ] }))
-    .unwrap();
-  let err = TodoGetItemTool::new()
-    .handle(&json!({ "title": t.title, "path": [5] }))
-    .unwrap_err();
-  assert!(err.to_string().contains("No task at path"));
+  assert_eq!(
+    out,
+    "Test list\na test list\n\n[ ] Plan the layout\n    [ ] Sketch rooms\n    [ ] Pick materials\n[ ] Hire contractors\n"
+  );
+  // and the popup reads the same thing
+  let doc = todo::current_doc().expect("a current list");
+  assert_eq!(todo::render(&doc), out);
 }
 
 #[test]
 fn set_status_updates_task() {
-  let t = TestTodo::new("set-status");
-  TodoDefineTool::new()
-    .handle(&json!({ "title": t.title, "description": "d", "tasks": [ { "text": "a task" } ] }))
-    .unwrap();
+  let _lock = exclusive();
+  define(json!([{ "text": "a task" }]));
   let out = TodoSetStatusTool::new()
-    .handle(&json!({ "title": t.title, "path": [0], "status": "done" }))
+    .handle(&json!({ "path": [0], "status": "done" }))
     .unwrap();
   assert!(out.contains("[x] a task"));
 }
 
 #[test]
-fn set_status_rejects_invalid_status() {
-  let t = TestTodo::new("bad-status");
-  TodoDefineTool::new()
-    .handle(&json!({ "title": t.title, "description": "d", "tasks": [ { "text": "a task" } ] }))
-    .unwrap();
+fn set_status_rejects_invalid_status_and_missing_path() {
+  let _lock = exclusive();
+  define(json!([{ "text": "a task" }]));
   let err = TodoSetStatusTool::new()
-    .handle(&json!({ "title": t.title, "path": [0], "status": "not-a-status" }))
+    .handle(&json!({ "path": [0], "status": "not-a-status" }))
     .unwrap_err();
   assert!(err.to_string().contains("Invalid status"));
+  let err = TodoSetStatusTool::new()
+    .handle(&json!({ "path": [5], "status": "done" }))
+    .unwrap_err();
+  assert!(err.to_string().contains("No task at path"));
 }
 
 #[test]
 fn update_add_edit_remove_reorder() {
-  let t = TestTodo::new("update-ops");
-  TodoDefineTool::new()
-    .handle(&json!({
-      "title": t.title,
-      "description": "d",
-      "tasks": [ { "text": "one" }, { "text": "two" } ]
-    }))
-    .unwrap();
+  let _lock = exclusive();
+  define(json!([{ "text": "one" }, { "text": "two" }]));
 
   // add a top-level task and a subtask of it
   let out = TodoUpdateTool::new()
-    .handle(&json!({
-      "title": t.title,
-      "operations": [
-        { "op": "add", "path": [], "text": "three" },
-        { "op": "add", "path": [2], "text": "three-a" }
-      ]
-    }))
+    .handle(&json!({ "operations": [
+      { "op": "add", "path": [], "text": "three" },
+      { "op": "add", "path": [2], "text": "three-a" }
+    ] }))
     .unwrap();
   assert!(out.contains("[ ] three"));
   assert!(out.contains("    [ ] three-a"));
 
   // edit
   let out = TodoUpdateTool::new()
-    .handle(&json!({
-      "title": t.title,
-      "operations": [ { "op": "edit", "path": [0], "text": "one (edited)" } ]
-    }))
+    .handle(&json!({ "operations": [ { "op": "edit", "path": [0], "text": "one (edited)" } ] }))
     .unwrap();
   assert!(out.contains("[ ] one (edited)"));
 
   // reorder: move "two" (index 1) to the front
   let out = TodoUpdateTool::new()
-    .handle(&json!({
-      "title": t.title,
-      "operations": [ { "op": "reorder", "path": [1], "index": 0 } ]
-    }))
+    .handle(&json!({ "operations": [ { "op": "reorder", "path": [1], "index": 0 } ] }))
     .unwrap();
   let two_pos = out.find("two").unwrap();
   let edited_pos = out.find("one (edited)").unwrap();
@@ -338,112 +238,56 @@ fn update_add_edit_remove_reorder() {
 
   // remove
   let out = TodoUpdateTool::new()
-    .handle(&json!({
-      "title": t.title,
-      "operations": [ { "op": "remove", "path": [0] } ]
-    }))
+    .handle(&json!({ "operations": [ { "op": "remove", "path": [0] } ] }))
     .unwrap();
   assert!(!out.contains("[ ] two"));
 }
 
 #[test]
 fn update_batch_is_atomic_on_failure() {
-  let t = TestTodo::new("atomic");
-  TodoDefineTool::new()
-    .handle(&json!({ "title": t.title, "description": "d", "tasks": [ { "text": "keep me" } ] }))
-    .unwrap();
+  let _lock = exclusive();
+  define(json!([{ "text": "keep me" }]));
 
   let err = TodoUpdateTool::new()
-    .handle(&json!({
-      "title": t.title,
-      "operations": [
-        { "op": "edit", "path": [0], "text": "changed" },
-        { "op": "remove", "path": [9] }
-      ]
-    }))
+    .handle(&json!({ "operations": [
+      { "op": "edit", "path": [0], "text": "changed" },
+      { "op": "remove", "path": [9] }
+    ] }))
     .unwrap_err();
   assert!(err.to_string().contains("Operation 1"));
 
-  let got = TodoGetTool::new()
-    .handle(&json!({ "title": t.title }))
-    .unwrap();
+  let got = TodoGetTool::new().handle(&json!({})).unwrap();
   assert!(got.contains("[ ] keep me"), "edit from the failed batch must not have applied:\n{}", got);
 }
 
 #[test]
-fn list_reports_progress_summary() {
-  let t = TestTodo::new("list-progress");
-  TodoDefineTool::new()
-    .handle(&json!({
-      "title": t.title,
-      "description": "d",
-      "tasks": [
-        { "text": "a", "status": "done" },
-        { "text": "b", "status": "in_progress" },
-        { "text": "c" }
-      ]
-    }))
-    .unwrap();
-
-  let out = TodoListTool::new().handle(&json!({})).unwrap();
-  let line = out
-    .lines()
-    .find(|l| l.contains(&t.title))
-    .unwrap_or_else(|| panic!("todo_list did not mention '{}':\n{}", t.title, out));
-  assert!(line.contains("1/3 done, 1 in progress, 1 pending"), "{}", line);
-}
-
-#[test]
-fn delete_removes_the_todo() {
-  let t = TestTodo::new("delete");
-  TodoDefineTool::new()
-    .handle(&json!({ "title": t.title, "description": "d", "tasks": [] }))
-    .unwrap();
-  TodoDeleteTool::new()
-    .handle(&json!({ "title": t.title }))
-    .unwrap();
-  let err = TodoGetTool::new()
-    .handle(&json!({ "title": t.title }))
-    .unwrap_err();
-  assert!(err.to_string().contains("No TODO named"));
-}
-
-#[test]
-fn operations_on_unknown_title_report_not_found() {
-  let title = "definitely-not-a-real-todo-title-xyz";
-  assert!(
-    TodoGetTool::new()
-      .handle(&json!({ "title": title }))
-      .unwrap_err()
-      .to_string()
-      .contains("No TODO named")
-  );
-  assert!(
-    TodoGetItemTool::new()
-      .handle(&json!({ "title": title, "path": [0] }))
-      .unwrap_err()
-      .to_string()
-      .contains("No TODO named")
-  );
-  assert!(
+fn delete_removes_the_list_and_everything_reports_none_defined() {
+  let _lock = exclusive();
+  define(json!([]));
+  TodoDeleteTool::new().handle(&json!({})).unwrap();
+  assert!(todo::current_doc().is_none());
+  for err in [
+    TodoGetTool::new().handle(&json!({})).unwrap_err(),
     TodoSetStatusTool::new()
-      .handle(&json!({ "title": title, "path": [0], "status": "done" }))
-      .unwrap_err()
-      .to_string()
-      .contains("No TODO named")
-  );
-  assert!(
-    TodoUpdateTool::new()
-      .handle(&json!({ "title": title, "operations": [] }))
-      .unwrap_err()
-      .to_string()
-      .contains("No TODO named")
-  );
-  assert!(
-    TodoDeleteTool::new()
-      .handle(&json!({ "title": title }))
-      .unwrap_err()
-      .to_string()
-      .contains("No TODO named")
-  );
+      .handle(&json!({ "path": [0], "status": "done" }))
+      .unwrap_err(),
+    TodoUpdateTool::new().handle(&json!({ "operations": [] })).unwrap_err(),
+    TodoDeleteTool::new().handle(&json!({})).unwrap_err(),
+  ] {
+    assert!(err.to_string().contains("No TODO defined yet"), "{}", err);
+  }
+}
+
+#[test]
+fn no_tool_takes_a_title_except_define() {
+  for tool in [
+    TodoUpdateTool::new().json_schema().unwrap(),
+    TodoGetTool::new().json_schema().unwrap(),
+    TodoSetStatusTool::new().json_schema().unwrap(),
+    TodoDeleteTool::new().json_schema().unwrap(),
+  ] {
+    let props = &tool["function"]["parameters"]["properties"];
+    assert!(props.get("title").is_none(), "{}", tool["function"]["name"]);
+  }
+  assert_eq!(todo::TOOL_NAMES.len(), 5);
 }

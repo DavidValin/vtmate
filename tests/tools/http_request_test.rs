@@ -37,9 +37,7 @@ mod tools {
       "to-do",
       "todo_define",
       "todo_update",
-      "todo_list",
       "todo_get",
-      "todo_get_item",
       "todo_set_status",
       "todo_delete",
     ]

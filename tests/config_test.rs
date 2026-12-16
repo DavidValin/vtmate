@@ -103,12 +103,10 @@ mod tools {
   // expand_tool_aliases, collapse_tool_aliases}`, which config.rs's tools
   // parsing, validation and writing call into.
   pub mod todo {
-    pub const TOOL_NAMES: [&str; 7] = [
+    pub const TOOL_NAMES: [&str; 5] = [
       "todo_define",
       "todo_update",
-      "todo_list",
       "todo_get",
-      "todo_get_item",
       "todo_set_status",
       "todo_delete",
     ];
@@ -631,9 +629,7 @@ tools = to-do, to-do, web_fetch
     vec![
       "todo_define".to_string(),
       "todo_update".to_string(),
-      "todo_list".to_string(),
       "todo_get".to_string(),
-      "todo_get_item".to_string(),
       "todo_set_status".to_string(),
       "todo_delete".to_string(),
       "web_fetch".to_string(),

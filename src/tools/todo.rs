@@ -21,9 +21,7 @@ use std::path::PathBuf;
 
 pub struct TodoDefineTool;
 pub struct TodoUpdateTool;
-pub struct TodoListTool;
 pub struct TodoGetTool;
-pub struct TodoGetItemTool;
 pub struct TodoSetStatusTool;
 pub struct TodoDeleteTool;
 
@@ -37,19 +35,9 @@ impl TodoUpdateTool {
     TodoUpdateTool
   }
 }
-impl TodoListTool {
-  pub fn new() -> Self {
-    TodoListTool
-  }
-}
 impl TodoGetTool {
   pub fn new() -> Self {
     TodoGetTool
-  }
-}
-impl TodoGetItemTool {
-  pub fn new() -> Self {
-    TodoGetItemTool
   }
 }
 impl TodoSetStatusTool {
@@ -63,20 +51,21 @@ impl TodoDeleteTool {
   }
 }
 
-/// The seven todo_* tool names, registered together under the single
-/// "to-do" alias in an agent's `tools=` line — see `config::parse_tools`.
-pub const TOOL_NAMES: [&str; 7] = [
+/// The todo_* tool names, registered together under the single "to-do"
+/// alias in an agent's `tools=` line - see `config::parse_tools`. They all
+/// act on the one TODO list there is (see `todo_path`).
+pub const TOOL_NAMES: [&str; 5] = [
   "todo_define",
   "todo_update",
-  "todo_list",
   "todo_get",
-  "todo_get_item",
   "todo_set_status",
   "todo_delete",
 ];
 
-/// A TODO list as stored on disk: title + description (both agent-supplied,
-/// shown by the `t` popup) plus its tasks.
+/// The TODO list as stored on disk: title + description (both agent-supplied,
+/// shown by the `t` popup) plus its tasks. There is exactly one: a new
+/// `todo_define` replaces it, so the agent and the popup can never disagree
+/// about which list is meant.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct TodoDoc {
   title: String,
@@ -86,11 +75,9 @@ pub(crate) struct TodoDoc {
   tasks: Vec<TodoItem>,
 }
 
-/// The TODO most recently written to disk — what the live `t` popup shows,
-/// on the assumption that whichever list the agent touched last is the one
-/// currently being worked.
-pub(crate) fn most_recent_doc() -> Option<TodoDoc> {
-  list_docs().into_iter().next().map(|(doc, _)| doc)
+/// The TODO list, if one has been defined - what the live `t` popup shows.
+pub(crate) fn current_doc() -> Option<TodoDoc> {
+  load_doc().ok()
 }
 
 /// Render a doc as `[ ]`/`[>]`/`[x]` checklist text, title and description
@@ -151,12 +138,6 @@ fn render_items(items: &[TodoItem], depth: usize, out: &mut String) {
   }
 }
 
-fn render_item(item: &TodoItem) -> String {
-  let mut out = String::new();
-  render_items(std::slice::from_ref(item), 0, &mut out);
-  out
-}
-
 fn count_statuses(items: &[TodoItem], counts: &mut (usize, usize, usize)) {
   for item in items {
     match item.status {
@@ -181,48 +162,17 @@ fn progress_summary(doc: &TodoDoc) -> String {
 // Storage
 // ------------------------------------------------------------------
 
-fn todos_dir() -> Result<PathBuf, String> {
+fn todo_path() -> Result<PathBuf, String> {
   let home = crate::util::get_user_home_path().ok_or("Could not determine home directory")?;
-  Ok(home.join(".vtmate").join("todos"))
+  Ok(home.join(".vtmate").join("todo.json"))
 }
 
-/// Lowercase, non-alphanumeric runs collapsed to a single '-', edge dashes
-/// trimmed — titles are the unique key, so this is also the filename.
-fn slugify(title: &str) -> String {
-  let mut slug = String::new();
-  let mut last_was_dash = true; // suppresses a leading dash
-  for c in title.chars() {
-    if c.is_ascii_alphanumeric() {
-      slug.push(c.to_ascii_lowercase());
-      last_was_dash = false;
-    } else if !last_was_dash {
-      slug.push('-');
-      last_was_dash = true;
-    }
-  }
-  while slug.ends_with('-') {
-    slug.pop();
-  }
-  if slug.is_empty() {
-    "untitled".to_string()
-  } else {
-    slug
-  }
-}
+const NO_TODO: &str = "No TODO defined yet. Use todo_define to create one.";
 
-fn doc_path(title: &str) -> Result<PathBuf, String> {
-  Ok(todos_dir()?.join(format!("{}.json", slugify(title))))
-}
-
-fn load_doc(title: &str) -> Result<TodoDoc, String> {
-  let path = doc_path(title)?;
-  let content = fs::read_to_string(&path).map_err(|_| {
-    format!(
-      "No TODO named '{}' found. Use todo_list to see existing TODOs.",
-      title
-    )
-  })?;
-  serde_json::from_str(&content).map_err(|e| format!("Failed to parse TODO '{}': {}", title, e))
+fn load_doc() -> Result<TodoDoc, String> {
+  let path = todo_path()?;
+  let content = fs::read_to_string(&path).map_err(|_| NO_TODO.to_string())?;
+  serde_json::from_str(&content).map_err(|e| format!("Failed to parse the TODO: {}", e))
 }
 
 fn write_atomically(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
@@ -236,70 +186,23 @@ fn write_atomically(path: &std::path::Path, contents: &str) -> std::io::Result<(
 }
 
 fn save_doc(doc: &TodoDoc) -> Result<(), String> {
-  let dir = todos_dir()?;
-  fs::create_dir_all(&dir).map_err(|e| format!("Failed to create TODO directory: {}", e))?;
-  let path = dir.join(format!("{}.json", slugify(&doc.title)));
-  let contents = serde_json::to_string_pretty(doc)
-    .map_err(|e| format!("Failed to serialize TODO '{}': {}", doc.title, e))?;
-  write_atomically(&path, &contents)
-    .map_err(|e| format!("Failed to write TODO '{}': {}", doc.title, e))
-}
-
-fn delete_doc(title: &str) -> Result<(), String> {
-  let path = doc_path(title)?;
-  fs::remove_file(&path).map_err(|_| {
-    format!(
-      "No TODO named '{}' found. Use todo_list to see existing TODOs.",
-      title
-    )
-  })
-}
-
-/// Every persisted TODO, most-recently-modified first.
-fn list_docs() -> Vec<(TodoDoc, std::time::SystemTime)> {
-  let dir = match todos_dir() {
-    Ok(d) => d,
-    Err(_) => return Vec::new(),
-  };
-  let mut out = Vec::new();
-  if let Ok(entries) = fs::read_dir(&dir) {
-    for entry in entries.flatten() {
-      let path = entry.path();
-      if path.extension().and_then(|e| e.to_str()) != Some("json") {
-        continue;
-      }
-      let modified = entry
-        .metadata()
-        .and_then(|m| m.modified())
-        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-      if let Ok(content) = fs::read_to_string(&path) {
-        if let Ok(doc) = serde_json::from_str::<TodoDoc>(&content) {
-          out.push((doc, modified));
-        }
-      }
-    }
+  let path = todo_path()?;
+  if let Some(dir) = path.parent() {
+    fs::create_dir_all(dir).map_err(|e| format!("Failed to create the TODO directory: {}", e))?;
   }
-  out.sort_by(|a, b| b.1.cmp(&a.1));
-  out
+  let contents = serde_json::to_string_pretty(doc)
+    .map_err(|e| format!("Failed to serialize the TODO: {}", e))?;
+  write_atomically(&path, &contents).map_err(|e| format!("Failed to write the TODO: {}", e))
+}
+
+fn delete_doc() -> Result<(), String> {
+  let path = todo_path()?;
+  fs::remove_file(&path).map_err(|_| NO_TODO.to_string())
 }
 
 // Tree navigation, addressed by an array of 0-based indices (e.g. [1, 0] =
 // subtask 0 of top-level task 1).
 // ------------------------------------------------------------------
-
-fn get_item<'a>(tasks: &'a [TodoItem], path: &[usize]) -> Result<&'a TodoItem, String> {
-  let (&idx, rest) = path
-    .split_first()
-    .ok_or("'path' must not be empty".to_string())?;
-  let item = tasks
-    .get(idx)
-    .ok_or_else(|| format!("No task at path {:?}", path))?;
-  if rest.is_empty() {
-    Ok(item)
-  } else {
-    get_item(&item.subtasks, rest)
-  }
-}
 
 fn get_item_mut<'a>(tasks: &'a mut [TodoItem], path: &[usize]) -> Result<&'a mut TodoItem, String> {
   let (&idx, rest) = path
@@ -534,16 +437,6 @@ impl Tool for TodoDefineTool {
       .map(parse_task)
       .collect::<Result<Vec<_>, _>>()?;
 
-    if doc_path(&title)?.exists() {
-      return Err(
-        format!(
-          "A TODO named '{}' already exists. Use todo_update/todo_set_status to continue it, or pick a different title.",
-          title
-        )
-        .into(),
-      );
-    }
-
     let doc = TodoDoc {
       title,
       description,
@@ -558,11 +451,11 @@ impl Tool for TodoDefineTool {
       "type": "function",
       "function": {
         "name": "todo_define",
-        "description": "Create a new named TODO list with a title, a description, and its initial tasks (which may have nested subtasks). Fails if a TODO with this title already exists — use todo_update or todo_set_status to continue an existing one instead.",
+        "description": "Define the TODO list: a title, a description, and its initial tasks (which may have nested subtasks). There is only one TODO list; this replaces any existing one, so to continue the current list use todo_update or todo_set_status instead.",
         "parameters": {
           "type": "object",
           "properties": {
-            "title": { "type": "string", "description": "Unique name identifying this TODO list" },
+            "title": { "type": "string", "description": "Short name for this TODO list" },
             "description": { "type": "string", "description": "Short description of what this TODO list is for" },
             "tasks": {
               "type": "array",
@@ -594,10 +487,6 @@ impl Tool for TodoUpdateTool {
     &self,
     tool_call_args: &Value,
   ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    let title = tool_call_args
-      .get("title")
-      .and_then(|v| v.as_str())
-      .ok_or("Missing 'title' argument")?;
     let operations_val = get_array(tool_call_args, "operations")?;
     let operations: Vec<Operation> = operations_val
       .into_iter()
@@ -605,7 +494,7 @@ impl Tool for TodoUpdateTool {
       .collect::<Result<_, _>>()
       .map_err(|e| format!("Invalid operation: {}", e))?;
 
-    let doc = load_doc(title)?;
+    let doc = load_doc()?;
     let mut tasks = doc.tasks.clone();
     // Applied to a clone, saved only once every operation has succeeded — an
     // update batch is all-or-nothing, so a failing operation never leaves the
@@ -627,56 +516,18 @@ impl Tool for TodoUpdateTool {
       "type": "function",
       "function": {
         "name": "todo_update",
-        "description": "Apply an ordered list of operations to an existing TODO's tasks, addressed by tree position. Applied atomically: if any operation fails, nothing is changed.",
+        "description": "Apply an ordered list of operations to the TODO list's tasks, addressed by tree position. Applied atomically: if any operation fails, nothing is changed.",
         "parameters": {
           "type": "object",
           "properties": {
-            "title": { "type": "string", "description": "Name of the TODO list to update" },
             "operations": {
               "type": "array",
               "description": "Operations applied in order. Each is an OBJECT (never a bare array or string) of the form {op, path, text?, status?, index?}: op is 'add'|'edit'|'remove'|'reorder'; path is an array of 0-based indices, e.g. [1, 0] = subtask 0 of top-level task 1. 'add': path is the PARENT path ([] for a new top-level task), text is required, status optional (default 'pending'), index optional insert position (default: append). 'edit': path + text (required). 'remove': path (required). 'reorder': path + index, the new position among its current siblings (both required). Example adding one top-level task and one subtask of it: [{\"op\": \"add\", \"path\": [], \"text\": \"Buy groceries\"}, {\"op\": \"add\", \"path\": [0], \"text\": \"Get milk\"}]",
               "items": { "type": "object" }
             }
           },
-          "required": ["title", "operations"]
+          "required": ["operations"]
         }
-      }
-    }))
-  }
-}
-
-impl Tool for TodoListTool {
-  fn name(&self) -> &str {
-    "todo_list"
-  }
-
-  fn handle(
-    &self,
-    _tool_call_args: &Value,
-  ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    let docs = list_docs();
-    if docs.is_empty() {
-      return Ok("No TODO lists yet. Use todo_define to create one.".to_string());
-    }
-    let mut out = String::new();
-    for (doc, _) in &docs {
-      out.push_str(&format!(
-        "- {} — {} ({})\n",
-        doc.title,
-        doc.description,
-        progress_summary(doc)
-      ));
-    }
-    Ok(out)
-  }
-
-  fn json_schema(&self) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
-    Ok(json!({
-      "type": "function",
-      "function": {
-        "name": "todo_list",
-        "description": "List every persisted TODO list (title, description, progress), most recently touched first. Use this to discover in-progress work and resume it.",
-        "parameters": { "type": "object", "properties": {} }
       }
     }))
   }
@@ -689,14 +540,10 @@ impl Tool for TodoGetTool {
 
   fn handle(
     &self,
-    tool_call_args: &Value,
+    _tool_call_args: &Value,
   ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    let title = tool_call_args
-      .get("title")
-      .and_then(|v| v.as_str())
-      .ok_or("Missing 'title' argument")?;
-    let doc = load_doc(title)?;
-    Ok(render(&doc))
+    let doc = load_doc()?;
+    Ok(format!("{}\n{}\n", render(&doc), progress_summary(&doc)))
   }
 
   fn json_schema(&self) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
@@ -704,56 +551,8 @@ impl Tool for TodoGetTool {
       "type": "function",
       "function": {
         "name": "todo_get",
-        "description": "Get the full contents of one named TODO list.",
-        "parameters": {
-          "type": "object",
-          "properties": {
-            "title": { "type": "string", "description": "Name of the TODO list to read" }
-          },
-          "required": ["title"]
-        }
-      }
-    }))
-  }
-}
-
-impl Tool for TodoGetItemTool {
-  fn name(&self) -> &str {
-    "todo_get_item"
-  }
-
-  fn handle(
-    &self,
-    tool_call_args: &Value,
-  ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    let title = tool_call_args
-      .get("title")
-      .and_then(|v| v.as_str())
-      .ok_or("Missing 'title' argument")?;
-    let path = parse_path(tool_call_args)?;
-    let doc = load_doc(title)?;
-    let item = get_item(&doc.tasks, &path)?;
-    Ok(render_item(item))
-  }
-
-  fn json_schema(&self) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
-    Ok(json!({
-      "type": "function",
-      "function": {
-        "name": "todo_get_item",
-        "description": "Get one task from a named TODO list, along with all of its subtasks.",
-        "parameters": {
-          "type": "object",
-          "properties": {
-            "title": { "type": "string", "description": "Name of the TODO list" },
-            "path": {
-              "type": "array",
-              "description": "0-based tree position, e.g. [1, 0] = subtask 0 of top-level task 1",
-              "items": { "type": "integer" }
-            }
-          },
-          "required": ["title", "path"]
-        }
+        "description": "Get the full contents of the TODO list, with a progress summary. Call this first when work might already be tracked, to resume it instead of redefining it.",
+        "parameters": { "type": "object", "properties": {} }
       }
     }))
   }
@@ -768,10 +567,6 @@ impl Tool for TodoSetStatusTool {
     &self,
     tool_call_args: &Value,
   ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    let title = tool_call_args
-      .get("title")
-      .and_then(|v| v.as_str())
-      .ok_or("Missing 'title' argument")?;
     let path = parse_path(tool_call_args)?;
     let status_str = tool_call_args
       .get("status")
@@ -779,7 +574,7 @@ impl Tool for TodoSetStatusTool {
       .ok_or("Missing 'status' argument")?;
     let status = TodoStatus::parse(status_str)?;
 
-    let mut doc = load_doc(title)?;
+    let mut doc = load_doc()?;
     {
       let item = get_item_mut(&mut doc.tasks, &path)?;
       item.status = status;
@@ -793,11 +588,10 @@ impl Tool for TodoSetStatusTool {
       "type": "function",
       "function": {
         "name": "todo_set_status",
-        "description": "Set one task's status in a named TODO list: 'pending', 'in_progress', or 'done'.",
+        "description": "Set one task's status in the TODO list: 'pending', 'in_progress', or 'done'.",
         "parameters": {
           "type": "object",
           "properties": {
-            "title": { "type": "string", "description": "Name of the TODO list" },
             "path": {
               "type": "array",
               "description": "0-based tree position, e.g. [1, 0] = subtask 0 of top-level task 1",
@@ -805,7 +599,7 @@ impl Tool for TodoSetStatusTool {
             },
             "status": { "type": "string", "enum": ["pending", "in_progress", "done"] }
           },
-          "required": ["title", "path", "status"]
+          "required": ["path", "status"]
         }
       }
     }))
@@ -819,14 +613,10 @@ impl Tool for TodoDeleteTool {
 
   fn handle(
     &self,
-    tool_call_args: &Value,
+    _tool_call_args: &Value,
   ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    let title = tool_call_args
-      .get("title")
-      .and_then(|v| v.as_str())
-      .ok_or("Missing 'title' argument")?;
-    delete_doc(title)?;
-    Ok(format!("Deleted TODO '{}'.", title))
+    delete_doc()?;
+    Ok("Deleted the TODO list.".to_string())
   }
 
   fn json_schema(&self) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
@@ -834,14 +624,8 @@ impl Tool for TodoDeleteTool {
       "type": "function",
       "function": {
         "name": "todo_delete",
-        "description": "Delete a named TODO list entirely.",
-        "parameters": {
-          "type": "object",
-          "properties": {
-            "title": { "type": "string", "description": "Name of the TODO list to delete" }
-          },
-          "required": ["title"]
-        }
+        "description": "Delete the TODO list entirely.",
+        "parameters": { "type": "object", "properties": {} }
       }
     }))
   }
