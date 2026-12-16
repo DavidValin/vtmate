@@ -1493,7 +1493,13 @@ fn react_loop_inner(
       available_tools,
       Some(&mut on_tool_call),
       Some(&mut on_reasoning_piece),
-      has_tools,
+      // `think` (whether to request the model's "thinking" mode), not
+      // `has_tools`: thinking stays off here like on every other path (see
+      // `reasoning_effort: "none"` in llm.rs), otherwise a Qwen3-class model
+      // reasons for a long while before every tool call and every reply.
+      // `on_reasoning_piece` remains a display-only safety net for a model
+      // that reasons unprompted (Gemma 4, DeepSeek, ...) despite this.
+      false,
     ));
 
     if let Err(e) = stream_result {
@@ -1636,13 +1642,14 @@ fn react_loop_inner(
         perform_save(&conversation_history, settings);
         return Some("User interrupted the request.".to_string());
       }
-      let args_str = serde_json::to_string(&call.arguments).unwrap_or_else(|_| "{}".to_string());
       let payload =
         serde_json::json!({ "name": call.name, "arguments": call.arguments }).to_string();
-      // Log tool execution to UI
+      // Show the call to the user as its name and a one-line summary of the
+      // arguments (the raw JSON is in the log, see `handle_tool_call`).
       let _ = tx_ui.send(format!(
-        "line|\n\x1b[42m\x1b[30m {} \x1b[0m {}",
-        call.name, args_str
+        "line|\n\x1b[42m\x1b[30m {} \x1b[0m \x1b[90m{}\x1b[0m",
+        call.name,
+        tool_call_summary(&call.arguments)
       ));
       let result = crate::tools::handle_tool_call(&payload);
       // handle_tool_call always returns Ok, wrapping errors in a JSON failure payload
@@ -2107,6 +2114,48 @@ impl ToolCallSpec {
 /// Normalize a raw tool call. OpenAI-style servers send `arguments` as a JSON string and
 /// always provide an `id`; Ollama's native API sends an object and no id, so a stable id
 /// is synthesized to pair the result message with the call.
+/// A tool call's arguments as one readable line for the conversation view:
+/// `key: value` pairs, strings unquoted, long values cut short, and lists or
+/// objects summed up by size instead of dumped. The full JSON still goes to
+/// the log (and to the tool), this is only what the user sees.
+pub(crate) fn tool_call_summary(args: &serde_json::Value) -> String {
+  const MAX_VALUE_CHARS: usize = 60;
+  fn short(s: &str) -> String {
+    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if s.chars().count() > MAX_VALUE_CHARS {
+      let cut: String = s.chars().take(MAX_VALUE_CHARS - 1).collect();
+      format!("{}…", cut.trim_end())
+    } else {
+      s
+    }
+  }
+  fn value(v: &serde_json::Value) -> String {
+    match v {
+      serde_json::Value::String(s) => short(s),
+      serde_json::Value::Array(items) => match items.len() {
+        0 => "[]".to_string(),
+        1 => "[1 item]".to_string(),
+        n => format!("[{} items]", n),
+      },
+      serde_json::Value::Object(map) => match map.len() {
+        0 => "{}".to_string(),
+        1 => "{1 field}".to_string(),
+        n => format!("{{{} fields}}", n),
+      },
+      other => short(&other.to_string()),
+    }
+  }
+  match args {
+    serde_json::Value::Object(map) if !map.is_empty() => map
+      .iter()
+      .map(|(k, v)| format!("{}: {}", k, value(v)))
+      .collect::<Vec<_>>()
+      .join("  "),
+    serde_json::Value::Object(_) | serde_json::Value::Null => String::new(),
+    other => value(other),
+  }
+}
+
 pub(crate) fn normalize_tool_call(tc: &serde_json::Value, iteration: i32, index: usize) -> ToolCallSpec {
   let func = tc
     .get("function")
@@ -2678,4 +2727,32 @@ mod tool_gate_tests {
     assert!(usable_tools(&agent).is_empty());
   }
 
+}
+
+#[cfg(test)]
+mod tool_call_summary_tests {
+  use super::*;
+
+  #[test]
+  fn arguments_read_as_key_value_pairs_not_json() {
+    let args = serde_json::json!({
+      "title": "Building a House Plan",
+      "description": "Initial top-level tasks",
+      "tasks": [{"text": "a"}, {"text": "b"}, {"text": "c"}]
+    });
+    let out = tool_call_summary(&args);
+    assert!(out.contains("title: Building a House Plan"), "{out}");
+    assert!(out.contains("tasks: [3 items]"), "{out}");
+    assert!(!out.contains('{') && !out.contains('"'), "{out}");
+  }
+
+  #[test]
+  fn long_values_are_cut_and_empty_arguments_show_nothing() {
+    let long = "x".repeat(200);
+    let out = tool_call_summary(&serde_json::json!({ "query": long }));
+    assert!(out.ends_with('…'), "{out}");
+    assert!(out.chars().count() < 80, "{out}");
+    assert_eq!(tool_call_summary(&serde_json::json!({})), "");
+    assert_eq!(tool_call_summary(&serde_json::Value::Null), "");
+  }
 }
