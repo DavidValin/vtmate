@@ -216,9 +216,17 @@ fn get_item_mut<'a>(tasks: &'a mut [TodoItem], path: &[usize]) -> Result<&'a mut
   let (&idx, rest) = path
     .split_first()
     .ok_or("'path' must not be empty".to_string())?;
-  let item = tasks
-    .get_mut(idx)
-    .ok_or_else(|| format!("No task at path {:?}", path))?;
+  let count = tasks.len();
+  let item = tasks.get_mut(idx).ok_or_else(|| match count {
+    0 => format!("No task at path {:?}: this level has no tasks yet", path),
+    n => format!(
+      "No task at path {:?}: index {} is out of range, this level has {} task(s) (indices 0 to {})",
+      path,
+      idx,
+      n,
+      n - 1
+    ),
+  })?;
   if rest.is_empty() {
     Ok(item)
   } else {
@@ -355,7 +363,11 @@ struct Operation {
 }
 
 fn apply_operation(tasks: &mut Vec<TodoItem>, op_idx: usize, op: &Operation) -> Result<(), String> {
-  let wrap = |e: String| format!("Operation {} ({}) failed: {}", op_idx, op.op, e);
+  let what = match &op.text {
+    Some(text) => format!("{} '{}'", op.op, text),
+    None => op.op.clone(),
+  };
+  let wrap = |e: String| format!("Operation {} ({}) failed: {}", op_idx, what, e);
   match op.op.as_str() {
     "add" => {
       let text = op
@@ -366,7 +378,12 @@ fn apply_operation(tasks: &mut Vec<TodoItem>, op_idx: usize, op: &Operation) -> 
         Some(s) => TodoStatus::parse(s).map_err(wrap)?,
         None => TodoStatus::Pending,
       };
-      let container = get_container_mut(tasks, &op.path).map_err(wrap)?;
+      let container = get_container_mut(tasks, &op.path).map_err(|e| {
+        wrap(format!(
+          "{}. For 'add', 'path' is the PARENT task to add under ([] for a new top-level task), not the position of the new task; a task must exist before subtasks are added under it",
+          e
+        ))
+      })?;
       let insert_at = op.index.unwrap_or(container.len()).min(container.len());
       container.insert(
         insert_at,

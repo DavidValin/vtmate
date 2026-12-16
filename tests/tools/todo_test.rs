@@ -314,3 +314,26 @@ fn update_accepts_path_plus_tasks_as_a_shorthand_for_adding_subtasks() {
   let err = TodoUpdateTool::new().handle(&json!({ "path": [0] })).unwrap_err();
   assert!(err.to_string().contains("'operations'"), "{err}");
 }
+
+#[test]
+fn add_under_a_missing_task_explains_what_exists_and_what_path_means() {
+  // The real failure: 12 operations, the 7th adding under top-level task 1
+  // when only one top-level task existed at that point. The error must say
+  // which indices exist and that add's path is the parent, so the model can
+  // correct its operations instead of resending them.
+  let _lock = exclusive();
+  define(json!(["Only task"]));
+  let err = TodoUpdateTool::new()
+    .handle(&json!({ "operations": [
+      { "op": "add", "path": [0], "text": "fine" },
+      { "op": "add", "path": [1], "text": "Research designs" }
+    ] }))
+    .unwrap_err()
+    .to_string();
+  assert!(err.contains("Operation 1 (add 'Research designs') failed"), "{err}");
+  assert!(err.contains("index 1 is out of range, this level has 1 task(s) (indices 0 to 0)"), "{err}");
+  assert!(err.contains("'path' is the PARENT task"), "{err}");
+  // atomic: the first, valid add did not apply either
+  let got = TodoGetTool::new().handle(&json!({})).unwrap();
+  assert!(!got.contains("fine"), "{got}");
+}

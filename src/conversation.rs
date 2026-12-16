@@ -1352,6 +1352,11 @@ fn react_loop_inner(
   let originals = apply_agent_settings(state, settings);
 
   let max_react_loop_iters = 20;
+  // Tool calls that failed this turn, by their exact payload, with the error:
+  // a model that answers a failure by sending the very same call again gets
+  // told so instead of running it again, and a third time ends the turn.
+  let mut failed_calls: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+  let mut repeated_failures: u32 = 0;
   let mut react_loop_count = 0;
   // Track the last reply text across iterations
   let mut last_reply = String::new();
@@ -1767,6 +1772,46 @@ fn react_loop_inner(
       }
       let payload =
         serde_json::json!({ "name": call.name, "arguments": call.arguments }).to_string();
+      if let Some(previous_error) = failed_calls.get(&payload).cloned() {
+        repeated_failures += 1;
+        if repeated_failures >= 2 {
+          // Twice told, still the same call: nothing new will come of a third
+          // run, so the turn ends here rather than burning the iterations.
+          let _ = tx_ui.send(format!(
+            "line|\n\x1b[41m\x1b[97m {} \x1b[0m \x1b[90mthe model keeps repeating a call that fails; giving up on this turn\x1b[0m",
+            call.name
+          ));
+          let _ = tx_ui.send("line|".to_string());
+          speak_filler(
+            tx_ui,
+            tts_tx,
+            tts_done_rx,
+            tool_failure_filler(&settings.language),
+            my_interrupt,
+            &settings.voice,
+          );
+          perform_save(&conversation_history, settings);
+          restore_agent_settings(state, originals);
+          return Some(last_reply);
+        }
+        let _ = tx_ui.send(format!(
+          "line|\n\x1b[43m\x1b[30m {} \x1b[0m \x1b[90msame call as the one that just failed - not run again\x1b[0m",
+          call.name
+        ));
+        let _ = tx_ui.send("line|".to_string());
+        react_messages.push(ChatMessage {
+          role: "tool".to_string(),
+          content: format!(
+            "Tool error: this is exactly the call that just failed, with the same arguments, so it was not run again. The error was: {}. Change the arguments to fix that, or tell the user what is blocking you.",
+            previous_error
+          ),
+          agent_name: None,
+          tool_call_id: Some(call.id.clone()),
+          tool_name: Some(call.name.clone()),
+          ..Default::default()
+        });
+        continue;
+      }
       // Show the call to the user as its name and a one-line summary of the
       // arguments (the raw JSON is in the log, see `handle_tool_call`).
       let _ = tx_ui.send(format!(
@@ -1797,6 +1842,7 @@ fn react_loop_inner(
               .join(", ")
           })
           .unwrap_or_default();
+        failed_calls.insert(payload.clone(), reasons.clone());
         // Display the tool failure in the UI
         let _ = tx_ui.send(format!("line|The tool `{}` failed: {}", call.name, reasons));
         let _ = tx_ui.send("line|".to_string());
