@@ -1643,6 +1643,11 @@ fn react_loop_inner(
         tool_calls.len()
       ),
     );
+    if !reply.is_empty() {
+      // the reply as the model sent it, for telling a tool call the model wrote
+      // as text apart from the model merely talking about one
+      crate::log::log("debug", &format!("react_loop: raw reply: {:?}", reply));
+    }
 
     // The model tried to call a tool by writing JSON into its reply and got the
     // JSON wrong: nothing to run, nothing to say. Hand it back as the failed
