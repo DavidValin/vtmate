@@ -455,6 +455,8 @@ impl Controller {
       && !self.state.save_modal_visible.load(Ordering::SeqCst)
       // a space typed into the settings popup is text, not push-to-talk
       && !crate::settings_ui::is_open(&self.state)
+      // same for the memory browser's edit form
+      && !crate::memory_ui::is_open(&self.state)
       // ...and so is one typed into the compose popup's message or path field
       && !crate::compose::space_is_text(&self.state)
       && matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat)

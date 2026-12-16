@@ -40,6 +40,13 @@ pub enum ClientMsg {
   /// Testing without a microphone: process `text` as if it had been
   /// transcribed from a hotkey utterance of this kind. Hidden.
   Say { text: String, kind: UtteranceKind },
+  /// `vtmate --import-memories` run while this vtmate owns the store: import
+  /// `text` (the file's content, either format) here and reply with an
+  /// ImportReport. Lines naming no agent get `default_agent` (`-a`).
+  ImportMemories {
+    text: String,
+    default_agent: Option<String>,
+  },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,6 +74,8 @@ pub enum ServerMsg {
   Error {
     message: String,
   },
+  /// Reply to ImportMemories: what was stored, refreshed, mapped, skipped.
+  ImportReport(crate::memory::io::ImportReport),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -80,6 +89,15 @@ pub struct StatusView {
   /// (setting name, combo)
   pub hotkeys: Vec<(String, String)>,
   pub uptime_s: u64,
+  /// `true` for `vtmate --daemon`. `false` when a terminal session owns the
+  /// socket: it holds the memory store and takes imports, but no attach or
+  /// control. Peers older than this field are daemons.
+  #[serde(default = "default_true")]
+  pub daemon: bool,
+}
+
+fn default_true() -> bool {
+  true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -138,11 +156,18 @@ pub struct StateView {
   pub save_modal_focus: u8,
   #[serde(default)]
   pub save_modal_folder: Option<String>,
+  /// The `t` TODO popup: open/closed (it is drawn from disk, so this is all
+  /// an attached terminal needs to mirror).
+  #[serde(default)]
+  pub todo_popup_visible: bool,
   /// The settings popup while it is open, so an attached terminal can draw
   /// it. The keys that drive it are handled by the daemon, which owns the
   /// agents file; the client only renders this copy.
   #[serde(default)]
   pub settings: Option<crate::settings_ui::SettingsUi>,
+  /// The memory browser popup while it is open, mirrored the same way.
+  #[serde(default)]
+  pub memory: Option<crate::memory_ui::MemoryUi>,
   /// The Enter compose popup while it is open, same idea as `settings`.
   #[serde(default)]
   pub compose: Option<crate::compose::ComposeUi>,
@@ -187,9 +212,14 @@ impl StateView {
       save_modal_check_html: state.save_modal_check_html.load(Ordering::SeqCst),
       save_modal_focus: *state.save_modal_focus.lock().unwrap(),
       save_modal_folder: state.save_modal_folder.lock().unwrap().clone(),
+      todo_popup_visible: state.todo_popup_visible.load(Ordering::SeqCst),
       settings: {
         let settings = state.settings_ui.lock().unwrap();
         settings.open.then(|| settings.clone())
+      },
+      memory: {
+        let memory = state.memory_ui.lock().unwrap();
+        memory.open.then(|| memory.clone())
       },
       compose: {
         let compose = state.compose_ui.lock().unwrap();
@@ -275,7 +305,11 @@ impl StateView {
       .store(self.save_modal_check_html, Ordering::SeqCst);
     *state.save_modal_focus.lock().unwrap() = self.save_modal_focus;
     *state.save_modal_folder.lock().unwrap() = self.save_modal_folder.clone();
+    state
+      .todo_popup_visible
+      .store(self.todo_popup_visible, Ordering::SeqCst);
     *state.settings_ui.lock().unwrap() = self.settings.clone().unwrap_or_default();
+    *state.memory_ui.lock().unwrap() = self.memory.clone().unwrap_or_default();
     *state.compose_ui.lock().unwrap() = self.compose.clone().unwrap_or_default();
   }
 }
@@ -315,8 +349,36 @@ pub fn connect() -> std::io::Result<LocalStream> {
   LocalStream::connect(name)
 }
 
-/// Ask the daemon for its status; `None` when no daemon answers within
-/// `timeout` (stale socket files are removed).
+/// Run `--import-memories` inside the vtmate that owns the socket, and so the
+/// store. Blocks until it has embedded and stored every line; the reply is
+/// the same report a local import produces.
+pub fn import_into_running(
+  text: &str,
+  default_agent: Option<&str>,
+) -> std::io::Result<crate::memory::io::ImportReport> {
+  let stream = connect()?;
+  let (reader, mut writer) = stream.split();
+  let mut reader = std::io::BufReader::new(reader);
+  write_msg(
+    &mut writer,
+    &ClientMsg::ImportMemories {
+      text: text.to_string(),
+      default_agent: default_agent.map(str::to_string),
+    },
+  )?;
+  match read_msg::<_, ServerMsg>(&mut reader)? {
+    Some(ServerMsg::ImportReport(report)) => Ok(report),
+    Some(ServerMsg::Error { message }) => Err(std::io::Error::other(message)),
+    other => Err(std::io::Error::other(format!(
+      "unexpected reply from the running vtmate: {:?}",
+      other
+    ))),
+  }
+}
+
+/// Ask the socket's owner for its status; `None` when nothing answers within
+/// `timeout` (stale socket files are removed). The owner is the daemon, or a
+/// terminal session (`StatusView::daemon` tells which).
 pub fn probe(timeout: Duration) -> Option<StatusView> {
   let deadline = Instant::now() + timeout;
   let stream = match connect() {

@@ -408,3 +408,50 @@ fn embedded_whisper_small() -> &'static [u8] {
 fn embedded_whisper_tiny() -> &'static [u8] {
   include_bytes!(concat!(env!("OUT_DIR"), "/embedded/ggml-tiny.bin"))
 }
+
+// MEMORY EMBEDDING MODEL (multilingual-e5-small, see src/embedding.rs)
+// ------------------------------------------------------------------
+
+const MEMORY_EMBEDDING_FILES: &[&str] = &["model.onnx", "tokenizer.json"];
+
+pub fn ensure_memory_embedding_assets() {
+  // Respect user override
+  if std::env::var_os("VTMATE_MEMORY_EMBEDDING_DIRECTORY").is_some() {
+    return;
+  }
+  let home = match get_user_home_path() {
+    Some(h) => h,
+    None => return,
+  };
+  let model_dir = home.join(".vtmate").join("memory").join("embedding-model");
+
+  let all_exist = MEMORY_EMBEDDING_FILES
+    .iter()
+    .all(|rel| model_dir.join(rel).exists());
+  if !all_exist {
+    let _ = fs::remove_dir_all(&model_dir);
+    if fs::create_dir_all(&model_dir).is_ok() {
+      for rel in MEMORY_EMBEDDING_FILES {
+        let _ = fs::write(model_dir.join(rel), embedded_memory_embedding_file(rel));
+      }
+    }
+  }
+
+  unsafe {
+    std::env::set_var("VTMATE_MEMORY_EMBEDDING_DIRECTORY", model_dir.as_os_str());
+  }
+}
+
+fn embedded_memory_embedding_file(rel: &str) -> &'static [u8] {
+  match rel {
+    "model.onnx" => include_bytes!(concat!(
+      env!("OUT_DIR"),
+      "/embedded/memory-embedding-model/model.onnx"
+    )),
+    "tokenizer.json" => include_bytes!(concat!(
+      env!("OUT_DIR"),
+      "/embedded/memory-embedding-model/tokenizer.json"
+    )),
+    _ => &[],
+  }
+}

@@ -83,6 +83,16 @@ pub struct AppState {
   pub baseurl: Arc<Mutex<String>>,
   pub model: Arc<Mutex<String>>,
   pub api_key: Arc<Mutex<String>>,
+  /// The live agent's memory extraction model (empty: its own model).
+  pub memory_model: Arc<Mutex<String>>,
+  /// The live agent's `memory_save` switch: facts from its turns are stored.
+  pub memory_save: Arc<AtomicBool>,
+  /// The live agent's `memory_remember` switch: its replies recall memories.
+  pub memory_remember: Arc<AtomicBool>,
+  /// The live agent's `memory_recall_max`: memories recalled per reply.
+  pub memory_recall_max: Arc<AtomicU64>,
+  /// The live agent's `tools` list, so `live_agent_settings` keeps it.
+  pub tools: Arc<Mutex<Vec<String>>>,
   pub system_prompt: Arc<Mutex<String>>,
   pub playback: PlaybackState,
   pub status_line: Arc<Mutex<String>>,
@@ -141,6 +151,8 @@ pub struct AppState {
   pub debate_modal_max_turns: Arc<Mutex<String>>,
   /// Caret position (in chars) inside `debate_modal_max_turns`.
   pub debate_modal_max_turns_caret: Arc<Mutex<usize>>,
+  /// The `t` popup showing the most recently touched TODO list: open/closed.
+  pub todo_popup_visible: Arc<AtomicBool>,
   /// The Ctrl+E save popup: open/closed.
   pub save_modal_visible: Arc<AtomicBool>,
   /// "[ ] Save as .txt and single .wav" checkbox.
@@ -178,6 +190,9 @@ pub struct AppState {
   pub daemon_mode: AtomicBool,
   /// The Ctrl+S settings popup: closed, or the agent list / form being edited.
   pub settings_ui: Arc<Mutex<crate::settings_ui::SettingsUi>>,
+  /// The `m` memory browser popup: closed, or the list / edit form / delete
+  /// confirmation being shown.
+  pub memory_ui: Arc<Mutex<crate::memory_ui::MemoryUi>>,
   /// The Enter compose popup: closed, or the message and files being edited.
   pub compose_ui: Arc<Mutex<crate::compose::ComposeUi>>,
   /// `--ptt` as it was given on the command line. It overrides what the file
@@ -196,6 +211,13 @@ impl AppState {
       baseurl: Arc::new(Mutex::new(String::new())),
       model: Arc::new(Mutex::new(String::new())),
       api_key: Arc::new(Mutex::new(String::new())),
+      memory_model: Arc::new(Mutex::new(String::new())),
+      memory_save: Arc::new(AtomicBool::new(false)),
+      memory_remember: Arc::new(AtomicBool::new(false)),
+      memory_recall_max: Arc::new(AtomicU64::new(
+        crate::config::DEFAULT_MEMORY_RECALL_MAX as u64,
+      )),
+      tools: Arc::new(Mutex::new(Vec::new())),
       system_prompt: Arc::new(Mutex::new(String::new())),
       ui: UiState {
         thinking: Arc::new(AtomicBool::new(false)),
@@ -242,6 +264,7 @@ impl AppState {
       debate_modal_caret: Arc::new(Mutex::new(0)),
       debate_modal_max_turns: Arc::new(Mutex::new(String::new())),
       debate_modal_max_turns_caret: Arc::new(Mutex::new(0)),
+      todo_popup_visible: Arc::new(AtomicBool::new(false)),
       save_modal_visible: Arc::new(AtomicBool::new(false)),
       save_modal_check_txt: Arc::new(AtomicBool::new(true)),
       save_modal_check_html: Arc::new(AtomicBool::new(false)),
@@ -259,6 +282,7 @@ impl AppState {
       tts_read_active: Arc::new(AtomicBool::new(false)),
       daemon_mode: AtomicBool::new(false),
       settings_ui: Arc::new(Mutex::new(crate::settings_ui::SettingsUi::default())),
+      memory_ui: Arc::new(Mutex::new(crate::memory_ui::MemoryUi::default())),
       compose_ui: Arc::new(Mutex::new(crate::compose::ComposeUi::default())),
       ptt_override: Mutex::new(None),
     }
@@ -291,6 +315,15 @@ impl AppState {
     *self.baseurl.lock().unwrap() = agent.baseurl.clone();
     *self.model.lock().unwrap() = agent.model.clone();
     *self.api_key.lock().unwrap() = agent.api_key.clone();
+    *self.memory_model.lock().unwrap() = agent.memory_model.clone();
+    self.memory_save.store(agent.memory_save, Ordering::Relaxed);
+    self
+      .memory_remember
+      .store(agent.memory_remember, Ordering::Relaxed);
+    self
+      .memory_recall_max
+      .store(agent.memory_recall_max as u64, Ordering::Relaxed);
+    *self.tools.lock().unwrap() = agent.tools.clone();
     *self.system_prompt.lock().unwrap() = agent.system_prompt.clone();
     self.ptt.store(agent.ptt, Ordering::Relaxed);
     self.sound_threshold_peak.store(
@@ -327,6 +360,11 @@ impl AppState {
       end_silence_ms: self.end_silence_ms.load(Ordering::Relaxed),
       voice_speed: self.speed.load(Ordering::Relaxed) as f32 / 10.0,
       system_prompt_name: None,
+      memory_model: self.memory_model.lock().unwrap().clone(),
+      memory_save: self.memory_save.load(Ordering::Relaxed),
+      memory_remember: self.memory_remember.load(Ordering::Relaxed),
+      memory_recall_max: self.memory_recall_max.load(Ordering::Relaxed) as usize,
+      tools: self.tools.lock().unwrap().clone(),
     }
   }
 
@@ -367,6 +405,9 @@ impl AppState {
     // `save_enabled`/`save_html_enabled` in daemon-mode reset paths).
     crate::playback::clear_wav_tx();
     crate::html_export::reset();
+    // Memories stay (they are long-term), but nothing before this point can
+    // be undone any more.
+    crate::memory::journal::clear();
   }
 }
 
@@ -440,6 +481,11 @@ mod tests {
       end_silence_ms: 900,
       voice_speed: 1.5,
       system_prompt_name: None,
+      memory_model: "llama3.1:8b".to_string(),
+      memory_save: true,
+      memory_remember: false,
+      memory_recall_max: 5,
+      tools: vec!["remember".to_string(), "web_fetch".to_string()],
     }
   }
 

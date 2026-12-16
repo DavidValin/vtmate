@@ -13,7 +13,7 @@ use crossbeam_channel::{Receiver, Sender, select};
 use std::fs;
 use std::path::Path;
 use std::sync::{
-  Arc, Mutex,
+  Arc, Mutex, OnceLock,
   atomic::{AtomicU64, Ordering},
 };
 use std::thread;
@@ -24,11 +24,18 @@ use uuid::Uuid;
 // API
 // ------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct ChatMessage {
   pub role: String,
   pub content: String,
   pub agent_name: Option<String>,
+  /// Tool calls requested by an assistant turn, in OpenAI shape
+  /// (`{id, type, function: {name, arguments}}`) with `arguments` as a parsed object.
+  pub tool_calls: Option<Vec<serde_json::Value>>,
+  /// For `role: "tool"` messages: id of the tool call this result answers.
+  pub tool_call_id: Option<String>,
+  /// For `role: "tool"` messages: name of the tool that produced the result.
+  pub tool_name: Option<String>,
 }
 
 pub type ConversationHistory = std::sync::Arc<std::sync::Mutex<Vec<ChatMessage>>>;
@@ -98,6 +105,28 @@ pub fn conversation_thread(
       send_user_message_ui(&tx_ui, &prompt, false);
       push_user_message(&conversation_history, &prompt);
       perform_save(&conversation_history, &settings_clone);
+      // Agents with tools on a provider that can take them: the tool loop
+      // streams, speaks and saves the reply itself.
+      let tools = usable_tools(&settings);
+      if !tools.is_empty() {
+        let state = GLOBAL_STATE.get().expect("AppState not initialized");
+        react_loop(
+          state,
+          &settings,
+          &conversation_history,
+          &tx_ui,
+          &tts_tx,
+          &tts_done_rx,
+          &rt,
+          &interrupt_counter,
+          prompt.clone(),
+          &tools,
+        );
+        crate::html_export::close_turn();
+        crate::log::log("info", "Quiet mode playback finished. Exiting.");
+        terminate(0);
+      }
+
       // already expanded by load_settings (inline escapes) or taken
       // verbatim from a [system_prompt] block
       let system_prompt = settings.system_prompt.clone();
@@ -121,6 +150,7 @@ pub fn conversation_thread(
             role: "assistant".to_string(),
             content: reply.clone(),
             agent_name: Some(settings.name.clone()),
+            ..Default::default()
           });
           hist.len() - 1
         };
@@ -201,6 +231,7 @@ pub fn conversation_thread(
         send_user_message_ui(&tx_ui, &subject, false);
         push_user_message(&conversation_history, &subject);
         perform_save(&conversation_history, &settings_clone);
+        remember_user_turn(&settings_clone, &conversation_history, &interrupt_counter);
         pending_user_msg = Some(subject);
       }
     }
@@ -212,6 +243,7 @@ pub fn conversation_thread(
         send_user_message_ui(&tx_ui, prompt, false);
         push_user_message(&conversation_history, prompt);
         perform_save(&conversation_history, &settings_clone);
+        remember_user_turn(&settings_clone, &conversation_history, &interrupt_counter);
         pending_user_msg = Some(prompt.clone());
       }
     }
@@ -303,6 +335,7 @@ pub fn conversation_thread(
                 push_user_message(&conversation_history, &user_text);
                 record_user_audio(&conversation_history, &utt.audio);
                 perform_save(&conversation_history, &settings_clone);
+                remember_user_turn(&settings_clone, &conversation_history, &interrupt_counter);
 
                 // Store user message for next agent to respond to
                 pending_user_msg = Some(user_text.clone());
@@ -555,6 +588,11 @@ pub fn conversation_thread(
           continue;
         }
 
+        if user_text.is_empty() {
+          crate::log::log("debug", "Transcription returned empty string");
+          continue;
+        }
+
         let speech_end_ms = crate::util::SPEECH_END_AT.load(std::sync::atomic::Ordering::SeqCst);
         let mut first_phrase_logged = false;
         if user_text.is_empty() {
@@ -567,16 +605,31 @@ pub fn conversation_thread(
         let user_text = compose_user_text(user_text, utt.attachment.as_deref());
 
         let system_prompt = state.system_prompt.lock().unwrap().clone();
+        // Conversation mode only: recall stored memories relevant to what the user
+        // just said ([memory] recall_max of them) through the system prompt. A
+        // debate turn never sends this prompt (it `continue`s below), so skip the
+        // lookup for it.
+        let in_debate = GLOBAL_STATE
+          .get()
+          .map_or(false, |s| s.debate_enabled.load(Ordering::SeqCst));
+        let system_prompt = if in_debate || !state.memory_remember.load(Ordering::Relaxed) {
+          system_prompt
+        } else {
+          let agent = state.agent_name.lock().unwrap().clone();
+          let language = state.language.lock().unwrap().clone();
+          let recall_max = state.memory_recall_max.load(Ordering::Relaxed) as usize;
+          crate::memory::augment_system_prompt(system_prompt, &user_text, &agent, &language, recall_max)
+        };
         let hist = conversation_history.lock().unwrap();
         let mut messages = Vec::new();
-        messages.push(ChatMessage{role:"system".to_string(), content:system_prompt.clone(), agent_name:None});
+        messages.push(ChatMessage{role:"system".to_string(), content:system_prompt.clone(), agent_name:None, ..Default::default()});
 
         for m in hist.iter() {
           messages.push(m.clone());
         }
         // Release the conversation history lock before re-acquiring it to push the user message
         std::mem::drop(hist);
-        messages.push(ChatMessage{role:"user".to_string(), content:user_text.clone(), agent_name:None});
+        messages.push(ChatMessage{role:"user".to_string(), content:user_text.clone(), agent_name:None, ..Default::default()});
 
         let my_interrupt = interrupt_counter.load(Ordering::SeqCst);
         if handle_interruption(&interrupt_counter, my_interrupt) {
@@ -590,6 +643,9 @@ pub fn conversation_thread(
         push_user_message(&conversation_history, &user_text);
         record_user_audio(&conversation_history, &utt.audio);
         perform_save(&conversation_history, &settings_clone);
+        // Memory extraction starts now, from the user's words alone, and runs
+        // alongside the reply rather than after it.
+        remember_user_turn(&settings_clone, &conversation_history, &interrupt_counter);
 
         // Check if debate mode is enabled
         let state = GLOBAL_STATE.get().expect("AppState not initialized");
@@ -611,6 +667,28 @@ pub fn conversation_thread(
           continue;
         }
 
+        // Agents with tools on a provider that can take them: the tool loop
+        // does the whole turn (streaming, phrase-by-phrase TTS, history, save).
+        let live_settings = state.live_agent_settings();
+        let tools = usable_tools(&live_settings);
+        if !tools.is_empty() {
+          react_loop(
+            state,
+            &live_settings,
+            &conversation_history,
+            &tx_ui,
+            &tts_tx,
+            &tts_done_rx,
+            &rt,
+            &interrupt_counter,
+            user_text.clone(),
+            &tools,
+          );
+          crate::memory::flush_ui_notices();
+          state.processing_response.store(false, Ordering::Relaxed);
+          continue;
+        }
+
         ui.thinking.store(true, Ordering::Relaxed);
 
         // --save-html: the reply streamed below lands at this history index;
@@ -620,7 +698,6 @@ pub fn conversation_thread(
           conversation_history.lock().unwrap().len(),
           &settings_clone.name,
         );
-
         // Snapshot interruption counter for this assistant turn.
         let speaker_arc = std::sync::Arc::new(std::sync::Mutex::new(PhraseSpeaker::new()));
 
@@ -653,8 +730,8 @@ pub fn conversation_thread(
             return;
           }
           // Short-lived lock: the guard is dropped at the end of this statement.
-          let phrase = speaker_arc_cloned_for_closure.lock().unwrap().push_text(piece);
-          if let Some(phrase) = phrase {
+          let phrases = speaker_arc_cloned_for_closure.lock().unwrap().push_text(piece);
+          for phrase in phrases {
             if !first_phrase_logged {
               let elapsed_ms = crate::util::now_ms(&START_INSTANT) - speech_end_ms;
               crate::log::log("info", &format!("Time from speech end to first phrase playback: {:.2?}", elapsed_ms));
@@ -715,6 +792,9 @@ pub fn conversation_thread(
         });
         // ignore join result to prevent panic on llm error
         let _join_result = handle.join();
+
+        // Memory notices held back while the reply streamed can show now.
+        crate::memory::flush_ui_notices();
         ui_thinking_cloned_for_closure.store(false, Ordering::Relaxed);
         // Nothing was produced (request failed / interrupted before the first
         // token): no audio will ever clear the flag, so clear it here.
@@ -983,11 +1063,23 @@ impl PhraseSpeaker {
   fn new() -> Self {
     Self { buf: String::new(), in_code: false }
   }
-  fn push_text(&mut self, s: &str) -> Option<SpokenPhrase> {
+  /// Phrases completed by `s`: one per line ended in the buffer so far, plus
+  /// the remainder when it ends a sentence. Whatever follows the last newline
+  /// stays buffered - a chunk such as ":\n\n1" (several tokens at once, as a
+  /// server buffering for tool calls sends them) must not glue the "1" of a
+  /// list marker onto the line before it.
+  fn push_text(&mut self, s: &str) -> Vec<SpokenPhrase> {
     self.buf.push_str(s);
-    // cap phrases by new lines or dots
-    let trigger = self.buf.contains('\n') || ends_sentence(&self.buf);
-    if trigger { self.flush() } else { None }
+    let mut out = Vec::new();
+    while let Some(nl) = self.buf.find('\n') {
+      let rest = self.buf.split_off(nl + 1);
+      out.extend(self.flush());
+      self.buf = rest;
+    }
+    if ends_sentence(&self.buf) {
+      out.extend(self.flush());
+    }
+    out
   }
   fn flush(&mut self) -> Option<SpokenPhrase> {
     let text = self.buf.trim_end().to_string();
@@ -1045,9 +1137,20 @@ fn handle_undo(
     drop(h);
   }
 
+  // Memories made for a turn whose user message is gone go with it.
+  let history_len = conversation_history.lock().unwrap().len();
+  let reverted = crate::memory::journal::undo_from(history_len);
+
   // Clear and re-render history
   let _ = tx_ui.send("redraw_full_history|".to_string());
   let _ = tx_ui.send("line|\n\x1b[32m↻ Last message reverted \x1b[0m\n".to_string());
+  if reverted > 0 {
+    let _ = tx_ui.send(format!(
+      "line|\x1b[90m🧠 {} memory change{} reverted\x1b[0m",
+      reverted,
+      if reverted == 1 { "" } else { "s" }
+    ));
+  }
 
   // Persist conversation after undo
   perform_save(&conversation_history, settings);
@@ -1063,6 +1166,12 @@ fn push_or_update_last_assistant(
   let mut hist = conversation_history.lock().unwrap();
   if let Some(last) = hist.last_mut() {
     if last.role == "assistant" {
+      let needs_gap = !last.content.is_empty()
+        && !last.content.ends_with(char::is_whitespace)
+        && !new_piece.starts_with(char::is_whitespace);
+      if needs_gap {
+        last.content.push(' ');
+      }
       last.content.push_str(new_piece);
       return;
     }
@@ -1071,8 +1180,837 @@ fn push_or_update_last_assistant(
     role: "assistant".to_string(),
     content: new_piece.to_string(),
     agent_name: Some(agent_name.to_string()),
+    ..Default::default()
   });
 }
+
+fn remove_empty_placeholder(conversation_history: &ConversationHistory) {
+  let mut hist = conversation_history.lock().unwrap();
+  if let Some(last) = hist.last() {
+    if last.role == "assistant" && last.content.is_empty() {
+      hist.pop();
+    }
+  }
+}
+
+/// The tools an agent's turn may use: its `tools` setting, when the provider
+/// can carry tool calls (`llm::supports_tool_calling`: local servers, the
+/// OpenAI-protocol hosted providers, every cli provider). An agent with tools
+/// on any other provider (anthropic-api, google-api) is warned about once and
+/// answers without them.
+fn usable_tools(settings: &crate::config::AgentSettings) -> Vec<String> {
+  if settings.tools.is_empty() {
+    return vec![];
+  }
+  if crate::llm::supports_tool_calling(&settings.provider) {
+    return settings.tools.clone();
+  }
+  static WARNED: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+  let mut warned = WARNED
+    .get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+    .lock()
+    .unwrap_or_else(|p| p.into_inner());
+  if warned.insert(settings.name.clone()) {
+    crate::log::log(
+      "warning",
+      &format!(
+        "agent '{}' lists tools ({}) but provider '{}' cannot carry tool calls yet; answering without tools",
+        settings.name,
+        settings.tools.join(", "),
+        settings.provider
+      ),
+    );
+  }
+  vec![]
+}
+
+/// One assistant turn with tool calling: the model may call the agent's tools
+/// any number of times before its final answer; text is displayed, spoken and
+/// persisted phrase by phrase as it streams. Same contract as `handle_reply`:
+/// busy flags, assistant placeholder, html turn, playback drain, save.
+fn react_loop(
+  state: &AppState,
+  settings: &crate::config::AgentSettings,
+  conversation_history: &ConversationHistory,
+  tx_ui: &Sender<String>,
+  tts_tx: &Sender<(String, u64, String)>,
+  tts_done_rx: &Receiver<u64>,
+  rt: &tokio::runtime::Runtime,
+  interrupt_counter: &Arc<AtomicU64>,
+  user_msg: String,
+  available_tools: &[String],
+) -> Option<String> {
+  let my_interrupt = interrupt_counter.load(Ordering::SeqCst);
+  state.ui.thinking.store(true, Ordering::Relaxed);
+  state.reply_in_flight.store(true, Ordering::Relaxed);
+  // Assistant placeholder: the label, and the slot streamed phrases update.
+  let turn_idx = {
+    let mut hist = conversation_history.lock().unwrap();
+    hist.push(ChatMessage {
+      role: "assistant".to_string(),
+      content: "".to_string(),
+      agent_name: Some(settings.name.clone()),
+      ..Default::default()
+    });
+    hist.len() - 1
+  };
+  crate::html_export::open_turn(turn_idx, &settings.name);
+
+  let reply = react_loop_inner(
+    state,
+    settings,
+    conversation_history,
+    tx_ui,
+    tts_tx,
+    tts_done_rx,
+    rt,
+    interrupt_counter,
+    user_msg,
+    available_tools,
+  );
+
+  state.ui.thinking.store(false, Ordering::Relaxed);
+  if interrupt_counter.load(Ordering::SeqCst) == my_interrupt {
+    // Let the reply's audio drain before the next turn can start (the html
+    // turn stays open until then, like `handle_reply` does).
+    wait_for_playback(state, interrupt_counter, my_interrupt);
+    perform_save(conversation_history, settings);
+  }
+  state.reply_in_flight.store(false, Ordering::Relaxed);
+  reply
+}
+
+fn react_loop_inner(
+  state: &AppState,
+  settings: &crate::config::AgentSettings,
+  conversation_history: &ConversationHistory,
+  tx_ui: &Sender<String>,
+  tts_tx: &Sender<(String, u64, String)>,
+  tts_done_rx: &Receiver<u64>,
+  rt: &tokio::runtime::Runtime,
+  interrupt_counter: &Arc<AtomicU64>,
+  user_msg: String,
+  available_tools: &[String],
+) -> Option<String> {
+  let system_prompt = settings.system_prompt.replace("\\n", "\n");
+  let system_prompt = augment_system_prompt(system_prompt, available_tools, &settings.language);
+  // Long-term memory recall: conversation mode only, never inside a debate.
+  let system_prompt = if state.debate_enabled.load(Ordering::SeqCst) || !settings.memory_remember {
+    system_prompt
+  } else {
+    crate::memory::augment_system_prompt(
+      system_prompt,
+      &user_msg,
+      &settings.name,
+      &settings.language,
+      settings.memory_recall_max,
+    )
+  };
+
+  let assistant_name = settings.name.clone();
+  let assistant_name_for_closure = assistant_name.clone();
+  let my_interrupt = interrupt_counter.load(Ordering::SeqCst);
+  let has_tools = !available_tools.is_empty();
+
+  // react_messages carries full reAct context (tool calls + outputs) across iterations.
+  // Only the final reply is pushed to conversation_history. The caller already
+  // pushed the empty assistant placeholder (and usually the user message) to
+  // the history: the placeholder is left out of the request, the user message
+  // is appended only when the history does not end with it.
+  let mut react_messages = vec![ChatMessage {
+    role: "system".to_string(),
+    content: system_prompt,
+    agent_name: None,
+    ..Default::default()
+  }];
+  {
+    let hist = conversation_history.lock().unwrap();
+    react_messages.extend(
+      hist
+        .iter()
+        .filter(|m| !(m.role == "assistant" && m.content.is_empty() && m.tool_calls.is_none()))
+        .cloned(),
+    );
+  }
+  let already_last = react_messages
+    .last()
+    .map_or(false, |m| m.role == "user" && m.content == user_msg);
+  if !already_last {
+    react_messages.push(ChatMessage {
+      role: "user".to_string(),
+      content: user_msg,
+      agent_name: None,
+      ..Default::default()
+    });
+  }
+
+  // Render assistant label once
+  let label = format!("\x1b[48;5;22;37m{}:\x1b[0m", assistant_name);
+  let _ = tx_ui.send("line|".to_string());
+  let _ = tx_ui.send(format!("line|{}", label));
+
+  let originals = apply_agent_settings(state, settings);
+
+  let max_react_loop_iters = 20;
+  // Tool calls that failed this turn, by their exact payload, with the error:
+  // a model that answers a failure by sending the very same call again gets
+  // told so instead of running it again, and a third time ends the turn.
+  let mut failed_calls: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+  let mut repeated_failures: u32 = 0;
+  let mut react_loop_count = 0;
+  // Track the last reply text across iterations
+  let mut last_reply = String::new();
+
+  loop {
+    react_loop_count += 1;
+    if react_loop_count > max_react_loop_iters {
+      crate::log::log(
+        "warning",
+        "react loop exceeded max iterations, using last text as final response",
+      );
+      // Prefer the last thing actually said; fall back to scanning react_messages.
+      let final_reply = if !last_reply.is_empty() {
+        last_reply.clone()
+      } else {
+        react_messages
+          .iter()
+          .rev()
+          .find(|m| m.role == "assistant" && !m.content.is_empty())
+          .map(|m| m.content.clone())
+          .unwrap_or_else(|| {
+            crate::log::log("error", "no text response found in react loop history");
+            "Lo siento, no pude completar la solicitud tras varios intentos.".to_string()
+          })
+      };
+      // last_reply was already displayed, spoken and pushed to conversation_history
+      // when it was produced. Anything else still has to be shown and spoken.
+      if last_reply.is_empty() {
+        let _ = tx_ui.send(format!("line|{}", final_reply));
+        let mut in_code = false;
+        for phrase in split_into_phrases(&final_reply) {
+          let spoken = crate::util::tts_text(&phrase, &mut in_code);
+          if !spoken.trim().is_empty() {
+            let _ = tts_tx.send((spoken, my_interrupt, settings.voice.clone()));
+            let _ = tts_done_rx.recv();
+          }
+        }
+        push_or_update_last_assistant(
+          &conversation_history,
+          &final_reply,
+          &assistant_name_for_closure,
+        );
+      }
+      perform_save(&conversation_history, settings);
+      restore_agent_settings(state, originals);
+      return Some(final_reply);
+    }
+    if interrupt_counter.load(Ordering::SeqCst) != my_interrupt {
+      // Remove empty assistant placeholder if still empty
+      remove_empty_placeholder(&conversation_history);
+      restore_agent_settings(state, originals);
+      perform_save(&conversation_history, settings);
+      return Some("User interrupted the request.".to_string());
+    }
+
+    let mut tool_calls: Vec<serde_json::Value> = Vec::new();
+    crate::log::log(
+      "debug",
+      &format!("react_loop: starting iteration {}", react_loop_count),
+    );
+    // Memory changes made by this iteration's tool calls belong to this turn's
+    // user message (for Undo); the scope also tells the memory tools which
+    // agent and language they serve, so their schemas list the right predicates.
+    let user_idx = conversation_history
+      .lock()
+      .unwrap()
+      .iter()
+      .rposition(|m| m.role == "user");
+    let _turn_scope =
+      user_idx.map(|idx| crate::memory::journal::begin(idx, &settings.name, &settings.language));
+    let speaker_arc = Arc::new(Mutex::new(PhraseSpeaker::new()));
+    let reply_accum = Arc::new(Mutex::new(String::new()));
+    // Separate accumulator for reasoning tokens (Gemma 4, DeepSeek, etc.)
+    // Reasoning is displayed with a visual distinction but NOT spoken via TTS.
+    let reasoning_accum = Arc::new(Mutex::new(String::new()));
+
+    // Text content is normally prose, displayed, spoken and persisted phrase by
+    // phrase as it streams. The exception, while tools are enabled, is a tool
+    // call the model wrote into the text (see `text_tool_call_start`): from
+    // where it begins, nothing goes to the screen or the speaker until the
+    // stream ends and it is executed, answered as malformed, or released as
+    // text after all. `hold_state` is (bytes of the reply fed to the speaker
+    // so far, where a text-form call begins if one has).
+    let hold_json = has_tools;
+    let hold_state: Arc<Mutex<(usize, Option<usize>)>> = Arc::new(Mutex::new((0, None)));
+    let mut on_piece = {
+      let speaker_arc = speaker_arc.clone();
+      let reply_accum = reply_accum.clone();
+      let hold_state = hold_state.clone();
+      let tx_ui = tx_ui.clone();
+      let tts_tx = tts_tx.clone();
+      let tts_done_rx = tts_done_rx.clone();
+      let voice = settings.voice.clone();
+      let conversation_history = conversation_history.clone();
+      let assistant_name = assistant_name.clone();
+      let my_interrupt = my_interrupt;
+      move |piece: &str| {
+        if piece.is_empty() {
+          return;
+        }
+        let phrases = {
+          let mut acc = reply_accum.lock().unwrap();
+          acc.push_str(piece);
+          let mut speaker = speaker_arc.lock().unwrap();
+          if !hold_json {
+            speaker.push_text(piece)
+          } else {
+            let mut hold = hold_state.lock().unwrap();
+            let (fed, json_start) = *hold;
+            if json_start.is_some() {
+              Vec::new()
+            } else if let Some(at) = text_tool_call_start(&acc[fed..]).map(|i| fed + i) {
+              // prose before the call is spoken right away, whole
+              let mut phrases = speaker.push_text(&acc[fed..at]);
+              phrases.extend(speaker.flush());
+              *hold = (at, Some(at));
+              phrases
+            } else {
+              let end = speakable_end(&acc, fed);
+              *hold = (end, None);
+              speaker.push_text(&acc[fed..end])
+            }
+          }
+        };
+        for phrase in &phrases {
+          speak_phrase(
+            &tx_ui,
+            &tts_tx,
+            &tts_done_rx,
+            &conversation_history,
+            phrase,
+            &assistant_name,
+            my_interrupt,
+            &voice,
+          );
+        }
+      }
+    };
+
+    let mut on_tool_call = |tc: &serde_json::Value| {
+      tool_calls.push(tc.clone());
+    };
+
+    // Reasoning callback: display with visual distinction, do NOT speak
+    let mut on_reasoning_piece = {
+      let reasoning_accum = reasoning_accum.clone();
+      let tx_ui = tx_ui.clone();
+      move |piece: &str| {
+        if piece.is_empty() {
+          return;
+        }
+        if let Ok(mut acc) = reasoning_accum.lock() {
+          acc.push_str(piece);
+        }
+        // Display reasoning with grey styling
+        let _ = tx_ui.send(format!("stream|\x1b[90m{}\x1b[0m", piece));
+      }
+    };
+
+    crate::log::log(
+      "debug",
+      &format!(
+        "react_loop: sending to LLM with tools: {:?}",
+        available_tools
+      ),
+    );
+    let stream_result = rt.block_on(crate::llm::llama_server_stream_response_into(
+      &react_messages,
+      &crate::llm::LlmTarget::from_settings(settings),
+      interrupt_counter.clone(),
+      my_interrupt,
+      &mut on_piece,
+      has_tools,
+      available_tools,
+      Some(&mut on_tool_call),
+      Some(&mut on_reasoning_piece),
+      // `think` (whether to request the model's "thinking" mode), not
+      // `has_tools`: thinking stays off here like on every other path (see
+      // `reasoning_effort: "none"` in llm.rs), otherwise a Qwen3-class model
+      // reasons for a long while before every tool call and every reply.
+      // `on_reasoning_piece` remains a display-only safety net for a model
+      // that reasons unprompted (Gemma 4, DeepSeek, ...) despite this.
+      false,
+    ));
+
+    if let Err(e) = stream_result {
+      crate::log::log("error", &format!("Streaming error: {}", e));
+      let _ = tx_ui.send(format!("line|\x1b[31mError getting response: {}\x1b[0m", e));
+      // Remove empty assistant placeholder if still empty
+      remove_empty_placeholder(&conversation_history);
+      restore_agent_settings(state, originals);
+      perform_save(&conversation_history, settings);
+      return Some(format!("Error getting response: {}", e));
+    }
+
+    // Settle what the streaming callback held back. A text-form tool call
+    // joins the tool calls and leaves the reply, so it never reaches the
+    // screen, the speaker or the history; a broken attempt at one is answered
+    // as a failed call below (`malformed_attempt`); anything else was prose
+    // after all and is released now, as is a trailing bracket that was only
+    // kept back in case.
+    let mut malformed_attempt: Option<(String, String)> = None;
+    if hold_json {
+      let (fed, json_start) = *hold_state.lock().unwrap();
+      let (prose, held, tail) = {
+        let acc = reply_accum.lock().unwrap();
+        match json_start {
+          Some(at) => (acc[..at].to_string(), Some(acc[at..].to_string()), String::new()),
+          None => (acc.clone(), None, acc[fed..].to_string()),
+        }
+      };
+      let mut release: Option<String> = (!tail.is_empty()).then_some(tail);
+      if let Some(held) = held {
+        match tool_calls_from_text(&held, available_tools) {
+          Some((calls, rest)) => {
+            crate::log::log(
+              "debug",
+              &format!("react_loop: {} tool call(s) taken from the reply text", calls.len()),
+            );
+            tool_calls.extend(calls);
+            *reply_accum.lock().unwrap() = format!("{}{}", prose, rest);
+            release = (!rest.is_empty()).then_some(rest);
+          }
+          None if text_tool_call_attempt(&held, available_tools).is_some() => {
+            let tool = text_tool_call_attempt(&held, available_tools).unwrap_or_default();
+            crate::log::log(
+              "debug",
+              &format!("react_loop: malformed text-form call to {}: {}", tool, held),
+            );
+            malformed_attempt = Some((tool, held));
+            *reply_accum.lock().unwrap() = prose;
+          }
+          None => release = Some(held),
+        }
+      }
+      if let Some(text) = release {
+        let phrases = speaker_arc.lock().unwrap().push_text(&text);
+        for phrase in &phrases {
+          speak_phrase(
+            tx_ui,
+            tts_tx,
+            tts_done_rx,
+            conversation_history,
+            phrase,
+            &assistant_name_for_closure,
+            my_interrupt,
+            &settings.voice,
+          );
+        }
+      }
+    }
+
+    // Flush remaining phrase (text already in reply_accum from raw pieces)
+    if let Some(last_phrase) = speaker_arc.lock().unwrap().flush() {
+      speak_phrase(
+        tx_ui,
+        tts_tx,
+        tts_done_rx,
+        conversation_history,
+        &last_phrase,
+        &assistant_name_for_closure,
+        my_interrupt,
+        &settings.voice,
+      );
+    }
+
+    // Final reply text
+    let reply = {
+      let mut acc = reply_accum.lock().unwrap();
+      let cloned = acc.clone();
+      acc.clear();
+      cloned
+    };
+
+    // Extract accumulated reasoning text
+    let reasoning = {
+      let mut acc = reasoning_accum.lock().unwrap();
+      let cloned = acc.clone();
+      acc.clear();
+      cloned
+    };
+
+    crate::log::log(
+      "debug",
+      &format!(
+        "react_loop: after stream - reply.len={}, reasoning.len={}, tool_calls.len={}",
+        reply.len(),
+        reasoning.len(),
+        tool_calls.len()
+      ),
+    );
+    if !reply.is_empty() {
+      // the reply as the model sent it, for telling a tool call the model wrote
+      // as text apart from the model merely talking about one
+      crate::log::log("debug", &format!("react_loop: raw reply: {:?}", reply));
+    }
+
+    // The model tried to call a tool by writing JSON into its reply and got the
+    // JSON wrong: nothing to run, nothing to say. Hand it back as the failed
+    // call it was, so the model retries through the tool-call channel (or
+    // answers in words) instead of the user hearing JSON read aloud.
+    if let Some((tool, raw)) = malformed_attempt.take() {
+      let _ = tx_ui.send(format!(
+        "line|\n\x1b[41m\x1b[97m {} \x1b[0m \x1b[90mmalformed tool call in the reply text, asking the model to retry\x1b[0m",
+        tool
+      ));
+      let _ = tx_ui.send("line|".to_string());
+      react_messages.push(ChatMessage {
+        role: "assistant".to_string(),
+        content: raw,
+        agent_name: Some(assistant_name_for_closure.clone()),
+        ..Default::default()
+      });
+      react_messages.push(ChatMessage {
+        role: "user".to_string(),
+        content: format!(
+          "That was not a valid tool call: the JSON is malformed. Call the tool `{}` again through the tool-calling interface with valid arguments, or reply in plain words. Never write tool calls as text.",
+          tool
+        ),
+        agent_name: None,
+        ..Default::default()
+      });
+      continue;
+    }
+
+    // No tool calls: LLM produced reasoning text
+    // ----------------------------------------------------------
+    if tool_calls.is_empty() {
+      if reply.is_empty() && reasoning.is_empty() {
+        // LLM produced nothing - force it to give a final text response
+        react_messages.push(ChatMessage {
+          role: "user".to_string(),
+          content: "Please provide your final response.".to_string(),
+          agent_name: None,
+          ..Default::default()
+        });
+        continue;
+      }
+
+      // Reply text was already displayed, spoken and pushed to history phrase by
+      // phrase during streaming. Without tools the stream IS the final answer, and with
+      // tools a text-only response ends the loop.
+      if !reply.is_empty() || !has_tools {
+        perform_save(&conversation_history, settings);
+        restore_agent_settings(state, originals);
+        return Some(reply);
+      }
+
+      // Tools available but the LLM only produced reasoning: keep it in context and
+      // let the model continue.
+      react_messages.push(ChatMessage {
+        role: "assistant".to_string(),
+        content: reasoning.clone(),
+        agent_name: Some(assistant_name_for_closure.clone()),
+        ..Default::default()
+      });
+      continue;
+    }
+
+    // Tool calls present. Any reply text was already displayed, spoken and persisted
+    // during streaming; remember it as the last thing said.
+    // ----------------------------------------------------------
+    if !reasoning.is_empty() {
+      let _ = tx_ui.send("line|".to_string());
+    }
+    if !reply.is_empty() {
+      last_reply = reply.clone();
+    } else if !tool_calls.is_empty() {
+      // The model didn't comply with the "announce before calling a tool"
+      // guideline in augment_system_prompt (a real possibility - it's a
+      // prompt instruction, not enforced) - fall back to a generic spoken
+      // announcement so a tool call is never silent.
+      speak_filler(
+        tx_ui,
+        tts_tx,
+        tts_done_rx,
+        tool_call_announcement_filler(&settings.language),
+        my_interrupt,
+        &settings.voice,
+      );
+    }
+
+    let calls: Vec<ToolCallSpec> = tool_calls
+      .iter()
+      .enumerate()
+      .map(|(i, tc)| normalize_tool_call(tc, react_loop_count, i))
+      .collect();
+
+    // The assistant turn that requested the tools, with its tool_calls, so the provider
+    // sees a proper tool exchange. Tool results must directly follow this message, so
+    // reasoning is deliberately not inserted as a separate assistant message here.
+    react_messages.push(ChatMessage {
+      role: "assistant".to_string(),
+      content: reply.clone(),
+      agent_name: Some(assistant_name_for_closure.clone()),
+      tool_calls: Some(calls.iter().map(ToolCallSpec::to_json).collect()),
+      ..Default::default()
+    });
+
+    crate::log::log(
+      "debug",
+      &format!("react_loop: executing {} tool calls", calls.len()),
+    );
+
+    // Execute tool calls; each result goes back as a `tool` message tied to its call id.
+    for call in &calls {
+      if interrupt_counter.load(Ordering::SeqCst) != my_interrupt {
+        crate::log::log("debug", "Interrupted during tool execution");
+        remove_empty_placeholder(&conversation_history);
+        restore_agent_settings(state, originals);
+        perform_save(&conversation_history, settings);
+        return Some("User interrupted the request.".to_string());
+      }
+      let payload =
+        serde_json::json!({ "name": call.name, "arguments": call.arguments }).to_string();
+      if let Some(previous_error) = failed_calls.get(&payload).cloned() {
+        repeated_failures += 1;
+        if repeated_failures >= 2 {
+          // Twice told, still the same call: nothing new will come of a third
+          // run, so the turn ends here rather than burning the iterations.
+          let _ = tx_ui.send(format!(
+            "line|\n\x1b[41m\x1b[97m {} \x1b[0m \x1b[90mthe model keeps repeating a call that fails; giving up on this turn\x1b[0m",
+            call.name
+          ));
+          let _ = tx_ui.send("line|".to_string());
+          speak_filler(
+            tx_ui,
+            tts_tx,
+            tts_done_rx,
+            tool_failure_filler(&settings.language),
+            my_interrupt,
+            &settings.voice,
+          );
+          perform_save(&conversation_history, settings);
+          restore_agent_settings(state, originals);
+          return Some(last_reply);
+        }
+        let _ = tx_ui.send(format!(
+          "line|\n\x1b[43m\x1b[30m {} \x1b[0m \x1b[90msame call as the one that just failed - not run again\x1b[0m",
+          call.name
+        ));
+        let _ = tx_ui.send("line|".to_string());
+        react_messages.push(ChatMessage {
+          role: "tool".to_string(),
+          content: format!(
+            "Tool error: this is exactly the call that just failed, with the same arguments, so it was not run again. The error was: {}. Change the arguments to fix that, or tell the user what is blocking you.",
+            previous_error
+          ),
+          agent_name: None,
+          tool_call_id: Some(call.id.clone()),
+          tool_name: Some(call.name.clone()),
+          ..Default::default()
+        });
+        continue;
+      }
+      // Show the call to the user as its name and a one-line summary of the
+      // arguments (the raw JSON is in the log, see `handle_tool_call`).
+      let _ = tx_ui.send(format!(
+        "line|\n\x1b[42m\x1b[30m {} \x1b[0m \x1b[90m{}\x1b[0m",
+        call.name,
+        tool_call_summary(&call.arguments)
+      ));
+      let result = crate::tools::handle_tool_call(&payload);
+      // handle_tool_call always returns Ok, wrapping errors in a JSON failure payload
+      let output =
+        result.unwrap_or_else(|e: Box<dyn std::error::Error + Send + Sync>| e.to_string());
+      let parsed: Option<serde_json::Value> = serde_json::from_str(&output).ok();
+      let is_failure = parsed
+        .as_ref()
+        .and_then(|v| v.get("status").and_then(|s| s.as_str()))
+        .map(|s| s == "failed")
+        .unwrap_or(false);
+      let content = if is_failure {
+        let reasons = parsed
+          .as_ref()
+          .and_then(|v| v.get("reasons"))
+          .and_then(|r| r.as_array())
+          .map(|arr| {
+            arr
+              .iter()
+              .filter_map(|r| r.as_str().map(|s| s.to_string()))
+              .collect::<Vec<_>>()
+              .join(", ")
+          })
+          .unwrap_or_default();
+        failed_calls.insert(payload.clone(), reasons.clone());
+        // Display the tool failure in the UI
+        let _ = tx_ui.send(format!("line|The tool `{}` failed: {}", call.name, reasons));
+        let _ = tx_ui.send("line|".to_string());
+        // Guaranteed spoken acknowledgment, independent of whether the model
+        // itself comments on the failure in its next turn (see the "if a tool
+        // call fails..." guideline in augment_system_prompt) - otherwise a
+        // broken tool can go through several silent retries before anything
+        // is heard.
+        speak_filler(
+          tx_ui,
+          tts_tx,
+          tts_done_rx,
+          tool_failure_filler(&settings.language),
+          my_interrupt,
+          &settings.voice,
+        );
+        format!("Tool error: {}. Try a different approach.", reasons)
+      } else {
+        // Display the tool result in the UI
+        let _ = tx_ui.send(format!("line|{}", output.trim()));
+        let _ = tx_ui.send("line|".to_string());
+        output
+      };
+
+      react_messages.push(ChatMessage {
+        role: "tool".to_string(),
+        content,
+        agent_name: None,
+        tool_call_id: Some(call.id.clone()),
+        tool_name: Some(call.name.clone()),
+        ..Default::default()
+      });
+    }
+
+    // Loop: send updated messages back to LLM
+  }
+}
+
+fn augment_system_prompt(
+  mut system_prompt: String,
+  available_tools: &[String],
+  language: &str,
+) -> String {
+  if !available_tools.is_empty() {
+    let current_date = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let cwd = std::env::current_dir()
+      .unwrap_or_default()
+      .to_string_lossy()
+      .to_string();
+    system_prompt.push_str("\n\nAvailable tools:\n");
+    for tool in available_tools {
+      match tool.as_str() {
+        "read_file" => {
+          system_prompt.push_str(
+            "        - read_file: Read file contents, including multiple range reads at once\n",
+          );
+        }
+        "apply_patch" => {
+          system_prompt
+            .push_str("        - apply_patch: applies a patch to a file using diff notation\n");
+        }
+        "bash_command" => {
+          system_prompt
+            .push_str("        - bash_command: Execute bash commands (ls, grep, find, etc.)\n");
+        }
+        "glob" => {
+          system_prompt
+            .push_str("        - glob: search for files using glob patterns like **/*.js or *\n");
+        }
+        "grep" => {
+          system_prompt.push_str("        - grep: search matching content across files in a directory using full regex syntax\n");
+        }
+        "search" => {
+          system_prompt.push_str("        - search: search online urls for a search term\n");
+        }
+        "web_fetch" => {
+          system_prompt.push_str("        - web_fetch: get page links and content of a url\n");
+        }
+        "store_memory" => {
+          system_prompt.push_str(
+            "        - store_memory: store a useful fact from the conversation for later recall\n",
+          );
+        }
+        "forget_memory" => {
+          system_prompt.push_str(
+            "        - forget_memory: delete stored memories the user says are wrong or outdated\n",
+          );
+        }
+        "remember" => {
+          system_prompt
+            .push_str("        - remember: retrieve relevant memories based on a query\n");
+        }
+        "todo_define" => {
+          system_prompt.push_str("        - todo_define: define the TODO list (title, description, initial tasks with optional nested subtasks); there is only one list and this replaces it\n");
+        }
+        "todo_update" => {
+          system_prompt.push_str("        - todo_update: apply add/edit/remove/reorder operations to the TODO list's tasks, addressed by a 0-based path array (e.g. [1, 0] = subtask 0 of top-level task 1); applied atomically\n");
+        }
+        "todo_get" => {
+          system_prompt.push_str("        - todo_get: read the TODO list with its progress\n");
+        }
+        "todo_set_status" => {
+          system_prompt.push_str("        - todo_set_status: set one task's status ('pending', 'in_progress', or 'done') in the TODO list\n");
+        }
+        "todo_delete" => {
+          system_prompt.push_str("        - todo_delete: delete the TODO list\n");
+        }
+        _ => {}
+      }
+    }
+    // Add dynamic HTTP request tools
+    let http_defs = crate::tools::http_request::load_http_request_definitions();
+    for def in http_defs {
+      if available_tools.contains(&def.tool_definition.name) {
+        system_prompt.push_str(&format!(
+          "        - {}: {}\n",
+          def.tool_definition.name, def.tool_definition.description
+        ));
+      }
+    }
+    system_prompt.push_str("\n");
+    // Every guideline below names only tools this agent actually has: a model
+    // told about a tool it cannot see (an agent without `search` told to
+    // search, say) announces a call it cannot make and the turn ends there.
+    let has = |name: &str| available_tools.iter().any(|t| t == name);
+    let works_with_files = has("read_file") || has("bash_command") || has("apply_patch") || has("glob") || has("grep");
+    system_prompt.push_str("      Guidelines:\n");
+    if has("read_file") && has("bash_command") {
+      system_prompt.push_str("        - Use read_file to examine files instead of bash_command.\n");
+    }
+    if has("bash_command") {
+      system_prompt.push_str("        - Use bash_command for file operations like ls, rg, find... or to build a smart command for a complex task in one go\n");
+      system_prompt.push_str(
+        "        - Use bash_command for new files, complete rewrites or append to end of file\n",
+      );
+    }
+    if has("apply_patch") {
+      system_prompt.push_str("        - Use apply_patch for precise file changes, unified diff patch should match exactly\n");
+      system_prompt.push_str("        - When changing multiple separate locations in one file, use one apply_patch call with multiple entries instead of multiple apply_patch calls\n");
+      system_prompt.push_str("        - Each apply_patch call uses the current file state, not old file states before applying changes to it. Do not emit overlapping or nested edits. Merge nearby changes into one apply_patch.\n");
+      system_prompt.push_str("        - Keep apply_patch as small as possible while still being unique in the file. Do not pad with large unchanged regions.\n");
+    }
+    system_prompt.push_str("        - Be concise in your responses\n");
+    if works_with_files {
+      system_prompt.push_str("        - Show file paths clearly when working with files\n");
+    }
+    system_prompt.push_str("\n");
+    if has("search") && has("web_fetch") {
+      system_prompt.push_str("        - If you need new information, use search to find results and then web_fetch to inspect the page content\n\n");
+    } else if has("search") {
+      system_prompt.push_str("        - If you need new information, use search to find results\n\n");
+    } else if has("web_fetch") {
+      system_prompt.push_str("        - If you need the content of a known url, use web_fetch\n\n");
+    }
+    system_prompt.push_str("        - Only call the tools listed above. If something would need a tool you do not have, say so plainly instead of announcing or pretending to use one.\n");
+    if available_tools.iter().any(|t| crate::tools::todo::TOOL_NAMES.contains(&t.as_str())) {
+      system_prompt.push_str("        - There is one TODO list and it persists across restarts. Call todo_get at the start of work that might already be tracked and continue it with todo_update and todo_set_status; todo_define replaces the whole list, so use it only for new work. Add subtasks with todo_update (op add, path of the parent task).\n");
+    }
+    system_prompt.push_str("        - Before calling a tool, say a brief phrase (3-6 words) in the same language as the rest of your reply, saying in your own words what you are about to do, as normal reply text without quotation marks, not inside the tool call itself. Never write out a tool's result yourself: call the tool and let its result speak.\n");
+    system_prompt.push_str("        - If a tool call fails or its result doesn't actually help, briefly say so (in the same language) before trying a different approach, instead of silently retrying.\n");
+    system_prompt.push_str(&format!("        Current date: {}\n", current_date));
+    system_prompt.push_str(&format!("        Current working directory: {}\n", cwd));
+    system_prompt.push_str(&format!("        Respond in language: {}\n", language));
+  }
+
+  system_prompt
+}
+
 
 fn handle_reply(
   state: &AppState,
@@ -1085,12 +2023,45 @@ fn handle_reply(
   interrupt_counter: &Arc<AtomicU64>,
   user_msg: String,
 ) -> Option<String> {
-  // Build messages for LLM
+  let my_interrupt = interrupt_counter.load(Ordering::SeqCst);
+
+  // Agents with tools on a provider that can take them: the tool loop does
+  // the whole turn, with the same flags, playback drain and save as below.
+  let tools = usable_tools(settings);
+  if !tools.is_empty() {
+    let reply = react_loop(
+      state,
+      settings,
+      conversation_history,
+      tx_ui,
+      tts_tx,
+      tts_done_rx,
+      rt,
+      interrupt_counter,
+      user_msg,
+      &tools,
+    );
+    crate::memory::flush_ui_notices();
+    return reply;
+  }
+
+  // Build messages for LLM. Long-term memory recall goes into the system
+  // prompt in conversation mode only, never inside a debate.
   let system_prompt = settings.system_prompt.clone();
+  let system_prompt = if state.debate_enabled.load(Ordering::SeqCst) || !settings.memory_remember {
+    system_prompt
+  } else {
+    crate::memory::augment_system_prompt(
+      system_prompt,
+      &user_msg,
+      &settings.name,
+      &settings.language,
+      settings.memory_recall_max,
+    )
+  };
   let messages =
     create_full_context_messages(system_prompt, user_msg.clone(), conversation_history);
 
-  let my_interrupt = interrupt_counter.load(Ordering::SeqCst);
   // Spinner for the request + streaming window - debate mode otherwise shows
   // no "busy" indicator at all here. Cleared once streaming ends (below),
   // not held through playback: the bottom bar already shows the play icon
@@ -1110,6 +2081,7 @@ fn handle_reply(
       role: "assistant".to_string(),
       content: "".to_string(),
       agent_name: Some(settings.name.clone()),
+      ..Default::default()
     });
     hist.len() - 1
   };
@@ -1143,12 +2115,12 @@ fn handle_reply(
       if let Ok(mut acc) = reply_accum.lock() {
         acc.push_str(piece);
       }
-      // Buffer via speaker and get phrase (if delimiter reached)
-      let phrase = {
+      // Buffer via speaker and get the phrases completed by this piece
+      let phrases = {
         let mut speaker = speaker_arc.lock().unwrap();
         speaker.push_text(piece)
       };
-      if let Some(ref phrase) = phrase {
+      for phrase in &phrases {
         let _ = tx_ui.send(format!("stream|{}", phrase.text));
         let _ = tx_ui.send("line|".to_string());
         // TTS (source code inside ``` is never spoken)
@@ -1205,6 +2177,7 @@ fn handle_reply(
     // Persist conversation on interruption
     perform_save(&conversation_history, settings);
     state.reply_in_flight.store(false, Ordering::Relaxed);
+    crate::memory::flush_ui_notices();
     return None;
   }
 
@@ -1259,7 +2232,376 @@ fn handle_reply(
   // audio that arrives late still lands in the turn it belongs to.
   perform_save(&conversation_history, settings);
   state.reply_in_flight.store(false, Ordering::Relaxed);
+  // Memory notices held back while the reply was in flight can show now.
+  crate::memory::flush_ui_notices();
   Some(reply)
+}
+
+/// A user message was just added to the history: extract its facts in the
+/// background, alongside the reply (the extractor only reads the user's
+/// words, so nothing from the reply is needed).
+fn remember_user_turn(
+  settings: &crate::config::AgentSettings,
+  conversation_history: &ConversationHistory,
+  interrupt_counter: &Arc<AtomicU64>,
+) {
+  let my_interrupt = interrupt_counter.load(Ordering::SeqCst);
+  crate::memory::extraction::spawn(settings, conversation_history, interrupt_counter, my_interrupt);
+}
+
+/// A tool call requested by the model, normalized to a single shape regardless of how
+/// the provider reported it.
+pub(crate) struct ToolCallSpec {
+  pub(crate) id: String,
+  pub(crate) name: String,
+  /// Parsed argument object (never a JSON string).
+  pub(crate) arguments: serde_json::Value,
+}
+
+impl ToolCallSpec {
+  /// OpenAI-shaped tool call as stored on the assistant turn that requested it.
+  fn to_json(&self) -> serde_json::Value {
+    serde_json::json!({
+      "id": self.id,
+      "type": "function",
+      "function": {
+        "name": self.name,
+        "arguments": self.arguments
+      }
+    })
+  }
+}
+
+/// Normalize a raw tool call. OpenAI-style servers send `arguments` as a JSON string and
+/// always provide an `id`; Ollama's native API sends an object and no id, so a stable id
+/// is synthesized to pair the result message with the call.
+/// A tool call's arguments as one readable line for the conversation view:
+/// `key: value` pairs, strings unquoted, long values cut short, and lists or
+/// objects summed up by size instead of dumped. The full JSON still goes to
+/// the log (and to the tool), this is only what the user sees.
+pub(crate) fn tool_call_summary(args: &serde_json::Value) -> String {
+  const MAX_VALUE_CHARS: usize = 60;
+  fn short(s: &str) -> String {
+    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if s.chars().count() > MAX_VALUE_CHARS {
+      let cut: String = s.chars().take(MAX_VALUE_CHARS - 1).collect();
+      format!("{}…", cut.trim_end())
+    } else {
+      s
+    }
+  }
+  fn value(v: &serde_json::Value) -> String {
+    match v {
+      serde_json::Value::String(s) => short(s),
+      serde_json::Value::Array(items) => match items.len() {
+        0 => "[]".to_string(),
+        1 => "[1 item]".to_string(),
+        n => format!("[{} items]", n),
+      },
+      serde_json::Value::Object(map) => match map.len() {
+        0 => "{}".to_string(),
+        1 => "{1 field}".to_string(),
+        n => format!("{{{} fields}}", n),
+      },
+      other => short(&other.to_string()),
+    }
+  }
+  match args {
+    serde_json::Value::Object(map) if !map.is_empty() => map
+      .iter()
+      .map(|(k, v)| format!("{}: {}", k, value(v)))
+      .collect::<Vec<_>>()
+      .join("  "),
+    serde_json::Value::Object(_) | serde_json::Value::Null => String::new(),
+    other => value(other),
+  }
+}
+
+/// Byte offset where a tool call written into the reply text begins: the
+/// first `{` (or `[` opening a list of them) followed by a `"name"` key. A
+/// small local model (llama3.2 through Ollama's /v1 endpoint, say) writes
+/// its template's bare `{"name": ..., "parameters": ...}` as content, often
+/// after a sentence of prose and sometimes on the same line, and the server
+/// passes it through unparsed. Text before that point is prose.
+pub(crate) fn text_tool_call_start(text: &str) -> Option<usize> {
+  let bytes = text.as_bytes();
+  (0..bytes.len())
+    .filter(|&i| bytes[i] == b'{' || bytes[i] == b'[')
+    .find(|&i| {
+      let compact: String = text[i..].chars().filter(|c| !c.is_whitespace()).take(10).collect();
+      compact.starts_with("{\"name\":") || compact.starts_with("[{\"name\":")
+    })
+}
+
+/// Whether `tail`, a reply's text from some `{` or `[` on, could still turn
+/// into a tool call once more of it has streamed in (`{"na` is one such
+/// start). Such a tail is kept from the speaker until the question settles.
+fn may_begin_text_tool_call(tail: &str) -> bool {
+  let compact: String = tail.chars().filter(|c| !c.is_whitespace()).collect();
+  compact.is_empty() || "{\"name\":".starts_with(&compact) || "[{\"name\":".starts_with(&compact)
+}
+
+/// How far `text` from `from` on can go to the speaker right now: up to the
+/// last `{` or `[` that may still begin a tool call, else all of it. Offsets
+/// are byte-based and only ever land on an ASCII bracket or the end.
+pub(crate) fn speakable_end(text: &str, from: usize) -> usize {
+  let bytes = text.as_bytes();
+  match (from..bytes.len()).rev().find(|&i| bytes[i] == b'{' || bytes[i] == b'[') {
+    Some(i) if may_begin_text_tool_call(&text[i..]) => i,
+    _ => text.len(),
+  }
+}
+
+/// Tool calls a model wrote into its reply text instead of the tool-call
+/// channel, from `text` starting at `text_tool_call_start`: the first JSON
+/// value there is one call object or an array of them, each naming one of
+/// `available_tools`, with `arguments` or `parameters` as an object (or a
+/// JSON string holding one). Returns the calls in the OpenAI shape
+/// `normalize_tool_call` reads, plus whatever prose follows the JSON.
+/// `None` when the JSON is broken or it is not a tool call at all.
+pub(crate) fn tool_calls_from_text(
+  text: &str,
+  available_tools: &[String],
+) -> Option<(Vec<serde_json::Value>, String)> {
+  let text = text.trim_start();
+  if !(text.starts_with('{') || text.starts_with('[')) {
+    return None;
+  }
+  let mut stream = serde_json::Deserializer::from_str(text).into_iter::<serde_json::Value>();
+  let value = stream.next()?.ok()?;
+  let rest = text[stream.byte_offset()..].trim().to_string();
+  let items: Vec<serde_json::Value> = match value {
+    serde_json::Value::Array(items) => items,
+    other => vec![other],
+  };
+  if items.is_empty() {
+    return None;
+  }
+  let mut calls = Vec::with_capacity(items.len());
+  for item in items {
+    // either flat (`name` at the top) or already wrapped in `function`
+    let func = item.get("function").unwrap_or(&item);
+    let name = func.get("name").and_then(|n| n.as_str())?;
+    if !available_tools.iter().any(|t| t == name) {
+      return None;
+    }
+    let args = func
+      .get("arguments")
+      .or_else(|| func.get("parameters"))
+      .cloned()
+      .unwrap_or_else(|| serde_json::json!({}));
+    let args = match args {
+      serde_json::Value::String(s) => serde_json::from_str::<serde_json::Value>(&s).ok()?,
+      other => other,
+    };
+    if !args.is_object() {
+      return None;
+    }
+    calls.push(serde_json::json!({
+      "type": "function",
+      "function": { "name": name, "arguments": args }
+    }));
+  }
+  Some((calls, rest))
+}
+
+/// The tool a text-form call was aiming at when `tool_calls_from_text`
+/// could not parse it: the text opens like JSON and names one of
+/// `available_tools` under a `"name"` key, but the JSON is broken (a small
+/// model dropping a `":`, say). Such a reply is a failed call to answer with
+/// an error, not prose to read aloud.
+fn text_tool_call_attempt(reply: &str, available_tools: &[String]) -> Option<String> {
+  let text = reply.trim_start();
+  if !(text.starts_with('{') || text.starts_with('[')) || !text.contains("\"name\"") {
+    return None;
+  }
+  available_tools
+    .iter()
+    .find(|tool| text.contains(&format!("\"{}\"", tool)))
+    .cloned()
+}
+
+pub(crate) fn normalize_tool_call(tc: &serde_json::Value, iteration: i32, index: usize) -> ToolCallSpec {
+  let func = tc
+    .get("function")
+    .cloned()
+    .unwrap_or(serde_json::Value::Null);
+  let name = func
+    .get("name")
+    .and_then(|n| n.as_str())
+    .unwrap_or("unknown")
+    .to_string();
+  let id = tc
+    .get("id")
+    .and_then(|v| v.as_str())
+    .filter(|s| !s.is_empty())
+    .map(str::to_string)
+    .unwrap_or_else(|| format!("call_{}_{}", iteration, index));
+  let args_value = func
+    .get("arguments")
+    .or_else(|| func.get("parameters"))
+    .cloned()
+    .unwrap_or(serde_json::Value::Null);
+  let arguments = match args_value {
+    serde_json::Value::String(s) => serde_json::from_str(&s).ok(),
+    serde_json::Value::Object(o) => Some(serde_json::Value::Object(o)),
+    _ => None,
+  }
+  .filter(|v| v.is_object())
+  .unwrap_or_else(|| serde_json::json!({}));
+  ToolCallSpec {
+    id,
+    name,
+    arguments,
+  }
+}
+
+/// Display (dimmed) and speak one of vtmate's own fillers. Unlike `speak_phrase`
+/// it leaves the history alone: the filler is not the model's words, and a
+/// model that finds "Okay, one moment." in its past turns starts saying it
+/// itself, then imitating the tool output that followed it, instead of
+/// calling the tool.
+fn speak_filler(
+  tx_ui: &Sender<String>,
+  tts_tx: &Sender<(String, u64, String)>,
+  tts_done_rx: &Receiver<u64>,
+  text: &str,
+  my_interrupt: u64,
+  voice: &str,
+) {
+  let _ = tx_ui.send(format!("stream|\x1b[90m{}\x1b[0m", text));
+  let _ = tx_ui.send("line|".to_string());
+  let _ = tts_tx.send((text.to_string(), my_interrupt, voice.to_string()));
+  let _ = tts_done_rx.recv();
+}
+
+/// Generic spoken announcement used right before executing tool calls when
+/// the model produced no reply text of its own that iteration - see the
+/// "announce before calling a tool" guideline in `augment_system_prompt`,
+/// which this backs up rather than replaces: it only fires when the model
+/// didn't already say something. Same language coverage and fallback as
+/// `tool_failure_filler` below.
+fn tool_call_announcement_filler(language: &str) -> &'static str {
+  match language.trim_matches('"') {
+    "ar" => "حسنًا، لحظة من فضلك.",
+    "bg" => "Добре, един момент.",
+    "bn" => "ঠিক আছে, একটু অপেক্ষা করুন।",
+    "ca" => "D'acord, un moment.",
+    "cs" => "Dobře, moment.",
+    "da" => "Okay, et øjeblik.",
+    "de" => "Okay, einen Moment.",
+    "el" => "Εντάξει, μια στιγμή.",
+    "en" => "Okay, one moment.",
+    "es" => "Vale, un momento.",
+    "et" => "Selge, üks hetk.",
+    "fi" => "Selvä, hetki vain.",
+    "fr" => "D'accord, un instant.",
+    "gu" => "ઠીક છે, એક ક્ષણ.",
+    "hi" => "ठीक है, एक पल.",
+    "hr" => "Dobro, trenutak.",
+    "hu" => "Rendben, egy pillanat.",
+    "id" => "Baik, sebentar.",
+    "it" => "Ok, un momento.",
+    "ja" => "はい、少々お待ちください。",
+    "kn" => "ಸರಿ, ಒಂದು ಕ್ಷಣ.",
+    "ko" => "네, 잠시만요.",
+    "lt" => "Gerai, akimirką.",
+    "lv" => "Labi, mirkli.",
+    "mr" => "ठीक आहे, एक क्षण.",
+    "nl" => "Oké, een moment.",
+    "pa" => "ਠੀਕ ਹੈ, ਇੱਕ ਪਲ.",
+    "pl" => "Dobrze, chwileczkę.",
+    "pt" => "Ok, um momento.",
+    "ro" => "Bine, un moment.",
+    "ru" => "Хорошо, одну секунду.",
+    "sk" => "Dobre, chvíľu.",
+    "sl" => "V redu, trenutek.",
+    "sv" => "Okej, ett ögonblick.",
+    "sw" => "Sawa, dakika moja.",
+    "ta" => "சரி, ஒரு கணம்.",
+    "te" => "సరే, ఒక్క క్షణం.",
+    "tr" => "Tamam, bir saniye.",
+    "uk" => "Добре, хвилинку.",
+    "vi" => "Được, chờ một chút.",
+    "zh" => "好的，请稍等。",
+    _ => "Okay, one moment.",
+  }
+}
+
+/// Short, fixed filler spoken right when a tool call hard-fails (see the
+/// `is_failure` branch above), so the user always hears *something*
+/// immediately rather than possibly waiting through several silent retries
+/// for the model to comment on it. Deterministic and not model-dependent, so
+/// unlike the model's own remarks it can't draw on the reply's language -
+/// picked from `settings.language` instead. Covers every language code any
+/// TTS backend here supports (union of `KOKORO_VOICES_PER_LANGUAGE`,
+/// `DEFAULT_OPENTTS_VOICES_PER_LANGUAGE`, `SUPERTONIC2_LANGS` and
+/// supertonic3's `SUPPORTED_LANGS`); falls back to English for anything else.
+fn tool_failure_filler(language: &str) -> &'static str {
+  match language.trim_matches('"') {
+    "ar" => "حسنًا، لم ينجح ذلك.",
+    "bg" => "Хм, това не проработи.",
+    "bn" => "উফ, এটা কাজ করেনি।",
+    "ca" => "Vaja, això no ha funcionat.",
+    "cs" => "Hmm, to nezafungovalo.",
+    "da" => "Hmm, det virkede ikke.",
+    "de" => "Hmm, das hat nicht geklappt.",
+    "el" => "Χμ, αυτό δεν πέτυχε.",
+    "en" => "Hmm, that didn't work.",
+    "es" => "Vaya, eso no funcionó.",
+    "et" => "Hmm, see ei õnnestunud.",
+    "fi" => "Hmm, se ei toiminut.",
+    "fr" => "Hmm, ça n'a pas marché.",
+    "gu" => "અરે, એ કામ ન થયું.",
+    "hi" => "अरे, वो काम नहीं हुआ.",
+    "hr" => "Hmm, to nije uspjelo.",
+    "hu" => "Hmm, ez nem sikerült.",
+    "id" => "Hmm, itu tidak berhasil.",
+    "it" => "Uhm, non ha funzionato.",
+    "ja" => "うーん、うまくいかなかった。",
+    "kn" => "ಅಯ್ಯೋ, ಅದು ಕೆಲಸ ಮಾಡಲಿಲ್ಲ.",
+    "ko" => "음, 그게 안 됐어요.",
+    "lt" => "Hmm, tai nepavyko.",
+    "lv" => "Hmm, tas neizdevās.",
+    "mr" => "अरे, ते झालं नाही.",
+    "nl" => "Hmm, dat werkte niet.",
+    "pa" => "ਓਹ, ਇਹ ਕੰਮ ਨਹੀਂ ਕੀਤਾ.",
+    "pl" => "Hmm, to nie zadziałało.",
+    "pt" => "Hmm, isso não funcionou.",
+    "ro" => "Hmm, asta n-a mers.",
+    "ru" => "Хм, не получилось.",
+    "sk" => "Hmm, to nefungovalo.",
+    "sl" => "Hmm, to ni delovalo.",
+    "sv" => "Hmm, det fungerade inte.",
+    "sw" => "Aa, hilo halikufanya kazi.",
+    "ta" => "அய்யோ, அது வேலை செய்யவில்லை.",
+    "te" => "అయ్యో, అది పని చేయలేదు.",
+    "tr" => "Hmm, bu işe yaramadı.",
+    "uk" => "Хм, це не спрацювало.",
+    "vi" => "Ừm, cái đó không được.",
+    "zh" => "嗯，没成功。",
+    _ => "Hmm, that didn't work.",
+  }
+}
+
+/// Display a completed phrase, hand it to TTS immediately and persist it in history.
+fn speak_phrase(
+  tx_ui: &Sender<String>,
+  tts_tx: &Sender<(String, u64, String)>,
+  tts_done_rx: &Receiver<u64>,
+  conversation_history: &ConversationHistory,
+  phrase: &SpokenPhrase,
+  assistant_name: &str,
+  my_interrupt: u64,
+  voice: &str,
+) {
+  let _ = tx_ui.send(format!("stream|{}", phrase.text));
+  let _ = tx_ui.send("line|".to_string());
+  if !phrase.tts.is_empty() {
+    let _ = tts_tx.send((phrase.tts.clone(), my_interrupt, voice.to_string()));
+    let _ = tts_done_rx.recv();
+  }
+  push_or_update_last_assistant(conversation_history, &phrase.text, assistant_name);
 }
 
 /// Split text into phrases for TTS (used in debate mode)
@@ -1299,6 +2641,7 @@ fn push_user_message(history: &ConversationHistory, text: &str) {
     role: "user".to_string(),
     content: text.to_string(),
     agent_name: None,
+    ..Default::default()
   });
 }
 
@@ -1379,11 +2722,13 @@ fn create_basic_messages(system_prompt: String, user_msg: String) -> Vec<ChatMes
       role: "system".to_string(),
       content: system_prompt,
       agent_name: None,
+      ..Default::default()
     },
     ChatMessage {
       role: "user".to_string(),
       content: user_msg,
       agent_name: None,
+      ..Default::default()
     },
   ]
 }
@@ -1400,20 +2745,28 @@ fn create_full_context_messages(
     role: "system".to_string(),
     content: system_prompt,
     agent_name: None,
+    ..Default::default()
   });
   // history messages
   let hist = conversation_history.lock().unwrap();
   for m in hist.iter() {
     messages.push(m.clone());
   }
-  // user message
-  messages.push(ChatMessage {
-    role: "user".to_string(),
-    content: user_msg,
-    agent_name: None,
-  });
+  // user message, unless the caller already appended it to the history
+  let already_last = hist
+    .last()
+    .map_or(false, |m| m.role == "user" && m.content == user_msg);
+  if !already_last {
+    messages.push(ChatMessage {
+      role: "user".to_string(),
+      content: user_msg,
+      agent_name: None,
+      ..Default::default()
+    });
+  }
   messages
 }
+
 
 fn apply_agent_settings(
   state: &crate::state::AppState,
@@ -1617,10 +2970,187 @@ mod phrase_speaker_tests {
   #[test]
   fn a_numbered_list_item_streams_as_one_phrase_not_split_at_its_marker() {
     let mut speaker = PhraseSpeaker::new();
-    assert!(speaker.push_text("1").is_none());
-    assert!(speaker.push_text(".").is_none());
-    assert!(speaker.push_text(" first line here").is_none());
-    let phrase = speaker.push_text(".").expect("sentence period flushes");
-    assert_eq!(phrase.text, "1. first line here.");
+    assert!(speaker.push_text("1").is_empty());
+    assert!(speaker.push_text(".").is_empty());
+    assert!(speaker.push_text(" first line here").is_empty());
+    let phrases = speaker.push_text(".");
+    assert_eq!(phrases.len(), 1, "sentence period flushes");
+    assert_eq!(phrases[0].text, "1. first line here.");
+  }
+
+  #[test]
+  fn text_after_a_newline_in_the_same_chunk_stays_buffered() {
+    // Several tokens in one chunk, the way a server buffering for tool calls
+    // delivers them: the "1" belongs to the next line, not to this one.
+    let mut speaker = PhraseSpeaker::new();
+    let phrases = speaker.push_text("Here is the plan:\n\n1");
+    assert_eq!(phrases.len(), 1);
+    assert_eq!(phrases[0].text, "Here is the plan:");
+    assert!(speaker.push_text(". Hire an architect").is_empty());
+    let phrases = speaker.push_text("\n2");
+    assert_eq!(phrases.len(), 1);
+    assert_eq!(phrases[0].text, "1. Hire an architect");
+    assert!(speaker.push_text(". Get permits").is_empty());
+    let last = speaker.flush().expect("remainder flushes at the end");
+    assert_eq!(last.text, "2. Get permits");
+  }
+
+  #[test]
+  fn several_lines_in_one_chunk_become_one_phrase_each() {
+    let mut speaker = PhraseSpeaker::new();
+    let phrases = speaker.push_text("- milk\n- eggs\n\n- bread\nDone.");
+    let texts: Vec<&str> = phrases.iter().map(|p| p.text.as_str()).collect();
+    assert_eq!(texts, vec!["- milk", "- eggs", "- bread", "Done."]);
+    assert!(speaker.flush().is_none());
+  }
+}
+
+#[cfg(test)]
+mod tool_gate_tests {
+  use super::*;
+
+  #[test]
+  fn tools_follow_provider_support() {
+    let mut agent = crate::config::AgentSettings::default();
+    agent.name = "t".into();
+    agent.tools = vec!["bash_command".into(), "remember".into()];
+    agent.provider = "ollama".into();
+    assert_eq!(usable_tools(&agent), agent.tools);
+    agent.provider = "openai-compatible-api".into();
+    assert_eq!(usable_tools(&agent), agent.tools);
+    agent.provider = "openai-api".into();
+    assert_eq!(usable_tools(&agent), agent.tools);
+    agent.provider = "claude-cli".into();
+    assert_eq!(usable_tools(&agent), agent.tools);
+    agent.provider = "anthropic".into();
+    assert!(usable_tools(&agent).is_empty());
+    agent.provider = "ollama".into();
+    agent.tools.clear();
+    assert!(usable_tools(&agent).is_empty());
+  }
+
+}
+
+#[cfg(test)]
+mod tool_call_summary_tests {
+  use super::*;
+
+  #[test]
+  fn arguments_read_as_key_value_pairs_not_json() {
+    let args = serde_json::json!({
+      "title": "Building a House Plan",
+      "description": "Initial top-level tasks",
+      "tasks": [{"text": "a"}, {"text": "b"}, {"text": "c"}]
+    });
+    let out = tool_call_summary(&args);
+    assert!(out.contains("title: Building a House Plan"), "{out}");
+    assert!(out.contains("tasks: [3 items]"), "{out}");
+    assert!(!out.contains('{') && !out.contains('"'), "{out}");
+  }
+
+  #[test]
+  fn long_values_are_cut_and_empty_arguments_show_nothing() {
+    let long = "x".repeat(200);
+    let out = tool_call_summary(&serde_json::json!({ "query": long }));
+    assert!(out.ends_with('…'), "{out}");
+    assert!(out.chars().count() < 80, "{out}");
+    assert_eq!(tool_call_summary(&serde_json::json!({})), "");
+    assert_eq!(tool_call_summary(&serde_json::Value::Null), "");
+  }
+}
+
+#[cfg(test)]
+mod text_tool_call_tests {
+  use super::*;
+
+  fn tools() -> Vec<String> {
+    crate::tools::todo::TOOL_NAMES.iter().map(|s| s.to_string()).collect()
+  }
+
+  #[test]
+  fn a_bare_json_tool_call_in_the_reply_becomes_a_tool_call() {
+    // llama3.2's own template shape, as Ollama's /v1 endpoint streams it back
+    // unparsed: `parameters`, not `arguments`, and a value that is itself a
+    // JSON string.
+    let reply = r#"{"name":"todo_define","parameters":{"title":"Build a small plan to build a house","description":"Create a plan","tasks":"[\"Gather materials\", \"Research designs\"]"}}"#;
+    let (calls, rest) = tool_calls_from_text(reply, &tools()).expect("one tool call");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(rest, "");
+    let spec = normalize_tool_call(&calls[0], 1, 0);
+    assert_eq!(spec.name, "todo_define");
+    assert_eq!(spec.arguments["title"], "Build a small plan to build a house");
+    assert!(spec.arguments["tasks"].is_string());
+  }
+
+  #[test]
+  fn arrays_and_openai_shaped_objects_are_accepted_too() {
+    let reply = r#"[{"function":{"name":"todo_delete","arguments":"{}"}}, {"name":"todo_get","arguments":{"title":"x"}}]"#;
+    let (calls, _) = tool_calls_from_text(reply, &tools()).expect("two tool calls");
+    assert_eq!(calls.len(), 2);
+    assert_eq!(normalize_tool_call(&calls[0], 1, 0).name, "todo_delete");
+    assert_eq!(normalize_tool_call(&calls[1], 1, 1).arguments["title"], "x");
+  }
+
+  #[test]
+  fn prose_unknown_tools_and_broken_json_stay_text() {
+    assert!(tool_calls_from_text("Sure, here is the plan.", &tools()).is_none());
+    assert!(tool_calls_from_text(r#"{"name":"search","parameters":{}}"#, &tools()).is_none());
+    assert!(tool_calls_from_text(r#"{"name":"todo_delete","parameters":"#, &tools()).is_none());
+    assert!(tool_calls_from_text(r#"{"title":"no name here"}"#, &tools()).is_none());
+    assert!(tool_calls_from_text("[]", &tools()).is_none());
+  }
+
+  #[test]
+  fn a_call_is_found_wherever_it_starts_in_the_reply() {
+    assert_eq!(text_tool_call_start(r#"{"name": "todo_get", "parameters": {}}"#), Some(0));
+    let after_prose = "Let me check that file\n{\"name\": \"todo_get\", \"parameters\": {}}";
+    assert_eq!(text_tool_call_start(after_prose), Some(23));
+    let same_line = "I'll add them. {\"name\": \"todo_update\", \"parameters\": {}}";
+    assert_eq!(text_tool_call_start(same_line), Some(15));
+    assert_eq!(text_tool_call_start("  [ {\"name\":\"x\"} ]"), Some(2));
+    assert_eq!(text_tool_call_start("Okay, {let me} think"), None);
+    assert_eq!(text_tool_call_start(r#"{"title": "not a call"}"#), None);
+    assert_eq!(text_tool_call_start(""), None);
+  }
+
+  #[test]
+  fn prose_is_released_up_to_a_bracket_that_may_still_start_a_call() {
+    // nothing ambiguous: everything can be spoken
+    assert_eq!(speakable_end("Sure, here it is.", 0), 17);
+    // a trailing `{"na` may become `{"name":` - keep it back
+    assert_eq!(speakable_end("Let me check {\"na", 0), 13);
+    assert_eq!(speakable_end("Let me check {", 0), 13);
+    // a bracket that cannot be a call any more is just text
+    assert_eq!(speakable_end("Okay, {let me} think", 0), 20);
+    // only text from `from` on is considered
+    assert_eq!(speakable_end("{\"name\": 1} and more", 12), 20);
+  }
+
+  #[test]
+  fn prose_after_the_call_comes_back_as_rest() {
+    let text = "{\"name\": \"todo_get\", \"parameters\": {}}\nThat is the list.";
+    let (calls, rest) = tool_calls_from_text(text, &tools()).expect("a call");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(rest, "That is the list.");
+  }
+}
+
+#[cfg(test)]
+mod malformed_text_tool_call_tests {
+  use super::*;
+
+  #[test]
+  fn broken_json_aimed_at_a_known_tool_is_an_attempt_not_prose() {
+    let tools: Vec<String> = crate::tools::todo::TOOL_NAMES.iter().map(|s| s.to_string()).collect();
+    // the `":` after "parameters" is missing - what a 3B model produced
+    let broken = r#"{"name":"todo_define","parameters{"title":"Building a House","tasks":[]}}"#;
+    assert!(tool_calls_from_text(broken, &tools).is_none());
+    assert_eq!(text_tool_call_attempt(broken, &tools).as_deref(), Some("todo_define"));
+    // valid JSON is not an "attempt", it is a call
+    assert!(tool_calls_from_text(r#"{"name":"todo_delete","parameters":{}}"#, &tools).is_some());
+    // prose, or JSON about something else, is neither
+    assert!(text_tool_call_attempt("Here is the plan: {step one}", &tools).is_none());
+    assert!(text_tool_call_attempt(r#"{"title":"todo_define is a tool"}"#, &tools).is_none());
+    assert!(text_tool_call_attempt(r#"{"name":"search","parameters{"#, &tools).is_none());
   }
 }

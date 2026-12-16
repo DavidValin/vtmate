@@ -6,6 +6,7 @@ use crossterm::terminal::{self};
 
 use ctrlc;
 use std::io::IsTerminal;
+use std::process;
 use std::sync::{Arc, OnceLock, atomic::Ordering};
 use std::thread;
 use std::time::Duration;
@@ -31,10 +32,15 @@ mod spoken_numbers;
 mod state;
 mod stt;
 mod text_field;
+mod tools;
 mod tts;
 mod ui;
 mod ui_file_browser;
 mod util;
+mod memory;
+mod memory_ui;
+mod embedding;
+
 use crate::conversation::Command;
 
 static START_INSTANT: OnceLock<Instant> = OnceLock::new();
@@ -119,7 +125,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     && !args.list_voices
     && args.stt.is_none();
   if bare_conversation_mode {
-    if daemon::ipc::probe(Duration::from_millis(300)).is_some() {
+    // A terminal session answering instead of a daemon takes no attach: this
+    // run goes on as its own session (without memory, which that one owns).
+    if daemon::ipc::probe(Duration::from_millis(300)).is_some_and(|s| s.daemon) {
       attach::run(&args);
     }
     // A daemon process exists but did not answer in time (busy, still
@@ -127,7 +135,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if let Some(pid) = daemon::paths::read_pid().filter(|p| daemon::paths::pid_alive(*p)) {
       for _ in 0..10 {
         thread::sleep(Duration::from_millis(300));
-        if daemon::ipc::probe(Duration::from_millis(500)).is_some() {
+        if daemon::ipc::probe(Duration::from_millis(500)).is_some_and(|s| s.daemon) {
           attach::run(&args);
         }
       }
@@ -143,6 +151,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
   assets::ensure_assets_env();
   assets::ensure_supertonic2_assets();
   assets::ensure_supertonic3_assets();
+  assets::ensure_memory_embedding_assets();
+  // long-term memory: load the sentence embedding model off the critical path
+  embedding::warm_up();
 
   // ---------------------------------------------------
   // setup thread communication channels
@@ -704,6 +715,23 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
   // CUDA error. crate::log's callback always writes errors to stderr.
   crate::log::install_ggml_log_callback();
 
+  // Memory inspection flags: print and exit.
+  if args.get_memories
+    || args.get_memories_by_subject.is_some()
+    || args.get_memories_by_predicate.is_some()
+    || args.get_memories_by_object.is_some()
+    || args.get_memories_by_location.is_some()
+    || args.get_memories_by_agent.is_some()
+    || args.export_memories.is_some()
+    || args.import_memories.is_some()
+    || args.query_memory.is_some()
+  {
+    // Plain line-oriented output: raw mode was switched on above and would
+    // leave every line hanging where the previous one ended.
+    let _ = terminal::disable_raw_mode();
+    process::exit(run_memory_cli(&args));
+  }
+
   // ---------------------------------------------------
   // Load Settings
   // ---------------------------------------------------
@@ -711,6 +739,17 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
   let _ = config::ensure_settings_file();
   let _ = config::ensure_agents_file();
   let settings_path = config::resolve_settings_path()?;
+  // [memory] / [predicates]: memory switches and the predicates the LLM may store
+  match config::load_memory_settings(&settings_path) {
+    Ok(m) => memory::configure(m),
+    Err(e) => {
+      let _ = terminal::disable_raw_mode();
+      eprintln!("✗ Failed to load settings: {}", e);
+      util::EXIT_LINE_PRINTED.store(true, Ordering::Relaxed);
+      thread::sleep(Duration::from_millis(300));
+      util::terminate(1);
+    }
+  }
   let agents_path = config::resolve_agents_path(&args)?;
 
   // load and file settings, merge cli args and validate
@@ -752,6 +791,10 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     .max_turns
     .store(args.max_turns.unwrap_or(0), Ordering::SeqCst);
   state::GLOBAL_STATE.set(state.clone()).unwrap();
+  // Own the daemon socket for this session's lifetime: `vtmate
+  // --import-memories` typed in another terminal is executed by this process,
+  // the one holding the store (see daemon::serve_session_socket).
+  daemon::serve_session_socket();
   // Set here rather than left for conversation_thread's own seeding: that
   // only runs after crate::stt::init loads the Whisper model, which can take
   // a few seconds, and the bottom bar (started right below) would otherwise
@@ -769,6 +812,10 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
   let mut initial_prompt: Option<String> = None;
   let status_line = state.status_line.clone();
   let conversation_history = state.conversation_history.clone();
+
+  // ---------------------------------------------------
+  // Thread: UI
+  // ---------------------------------------------------
 
   // Start UI thread
   let ui_handle = ui::spawn_ui_thread(
@@ -809,6 +856,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
       tx_action: None,
     },
   )?;
+
+  // Set global UI sender for memory notifications
+  crate::memory::TX_UI.set(engine.tx_ui.clone()).unwrap();
 
   // ---------------------------------------------------
   // Thread: keyboard
@@ -1172,4 +1222,229 @@ fn run_clone_voice_cli(voice_name: &str, language: &str, wav_file: &str, ref_tex
       util::terminate(1);
     }
   }
+}
+
+/// `--get-memories*` and `--query-memory`: print the matching units, one per
+/// line, and return the exit code. `--query-memory` lists the nearest units
+/// with their cosine distance (0 = identical) regardless of the recall
+/// threshold, so the threshold can be tuned against real data.
+fn run_memory_cli(args: &config::Args) -> i32 {
+  use crate::memory::with_memory;
+
+  // [memory] / [predicates]: a local import resolves predicates against the
+  // configured list, like the running instance does.
+  let _ = config::ensure_settings_file();
+  match config::resolve_settings_path().and_then(|p| config::load_memory_settings(&p)) {
+    Ok(m) => memory::configure(m),
+    Err(e) => {
+      eprintln!("✗ Failed to load settings: {}", e);
+      return 1;
+    }
+  }
+
+  if let Some(path) = &args.import_memories {
+    return import_memories(path, args.agent.as_deref());
+  }
+  // Everything below opens the store here, which sled refuses while another
+  // vtmate holds it: say which one, instead of surfacing its lock error.
+  if let Some(status) = daemon::ipc::probe(Duration::from_millis(300)) {
+    eprintln!(
+      "✗ vtmate (pid {}) is running and owns the memory store. Only --import-memories works meanwhile (the running vtmate performs it); for the rest use its memory browser (`m`) or close it first.",
+      status.pid
+    );
+    return 1;
+  }
+  if let Some(path) = &args.export_memories {
+    return export_memories(path);
+  }
+
+  let lines: anyhow::Result<Vec<String>> = if let Some(query) = &args.query_memory {
+    crate::embedding::embed_query(query).and_then(|embedding| {
+      with_memory(|m| Ok(m.search(&embedding, 20))).map(|hits| {
+        hits
+          .into_iter()
+          .map(|h| {
+            format!(
+              "{:.3}  {}",
+              h.distance,
+              describe_memory(&h.unit)
+            )
+          })
+          .collect()
+      })
+    })
+  } else {
+    with_memory(|m| {
+      Ok(if args.get_memories {
+        m.all()
+      } else if let Some(s) = &args.get_memories_by_subject {
+        m.get_by_subject(s)
+      } else if let Some(p) = &args.get_memories_by_predicate {
+        m.get_by_predicate(p)
+      } else if let Some(o) = &args.get_memories_by_object {
+        m.get_by_object(o)
+      } else if let Some(a) = &args.get_memories_by_agent {
+        m.get_by_agent(a)
+      } else if let Some(l) = &args.get_memories_by_location {
+        m.get_by_location(l)
+      } else {
+        vec![]
+      })
+    })
+    .map(|units| {
+      units
+        .into_iter()
+        .map(|u| describe_memory(&u))
+        .collect()
+    })
+  };
+
+  match lines {
+    Ok(lines) if lines.is_empty() => {
+      eprintln!("No matching memories");
+      0
+    }
+    Ok(lines) => {
+      if args.query_memory.is_some() {
+        eprintln!(
+          "distance  memory   (recall keeps distances <= {:.2})",
+          crate::memory::RECALL_MAX_DISTANCE
+        );
+      }
+      for line in lines {
+        println!("{line}");
+      }
+      0
+    }
+    Err(e) => {
+      eprintln!("memory error: {e:#}");
+      1
+    }
+  }
+}
+
+/// One memory as the CLI prints it: `[agent] subject predicate object (in
+/// location, date)`, each part in its own colour on a terminal, plain text
+/// when piped.
+fn describe_memory(unit: &crate::memory::KnowledgeUnit) -> String {
+  let colour = std::io::stdout().is_terminal();
+  let paint = |code: &str, text: &str| -> String {
+    if colour {
+      format!("\x1b[{code}m{text}\x1b[0m")
+    } else {
+      text.to_string()
+    }
+  };
+  let when = chrono::DateTime::<chrono::Local>::from(unit.timestamp)
+    .format("%Y-%m-%d %H:%M")
+    .to_string();
+  let mut line = String::new();
+  if !unit.agent.trim().is_empty() {
+    line.push_str(&paint("90", &format!("[{}]", unit.agent)));
+    line.push(' ');
+  }
+  line.push_str(&paint("32", &unit.subject)); // green
+  line.push(' ');
+  line.push_str(&paint("34", &unit.predicate.name)); // blue
+  line.push(' ');
+  line.push_str(&paint("35", &unit.object)); // magenta
+  line.push_str(" (");
+  if let Some(loc) = unit.location.as_deref().filter(|l| !l.trim().is_empty()) {
+    line.push_str("in ");
+    line.push_str(&paint("36", loc)); // cyan
+    line.push_str(", ");
+  }
+  line.push_str(&paint("33", &when)); // yellow
+  line.push(')');
+  line
+}
+
+/// `--export-memories <file>`: every memory as JSON lines; `-` writes to stdout.
+fn export_memories(path: &str) -> i32 {
+  let text = match crate::memory::io::export_jsonl() {
+    Ok(t) => t,
+    Err(e) => {
+      eprintln!("memory error: {e:#}");
+      return 1;
+    }
+  };
+  let count = text.lines().count();
+  let written = if path == "-" {
+    use std::io::Write;
+    std::io::stdout().write_all(text.as_bytes()).map_err(|e| e.to_string())
+  } else {
+    std::fs::write(path, &text).map_err(|e| format!("writing {path}: {e}"))
+  };
+  match written {
+    Ok(()) => {
+      if path != "-" {
+        eprintln!("Exported {count} memories to {path}");
+      }
+      0
+    }
+    Err(e) => {
+      eprintln!("memory error: {e}");
+      1
+    }
+  }
+}
+
+/// `--import-memories <file>`: JSON lines or `subject | predicate | object | location`
+/// per line; `-` reads stdin. Lines without an agent get `default_agent` (-a).
+/// While a vtmate runs (daemon or terminal session) it owns the store, so the
+/// import is sent to it over ipc and performed there; otherwise it is done
+/// here. Same report and exit codes either way.
+fn import_memories(path: &str, default_agent: Option<&str>) -> i32 {
+  let text = if path == "-" {
+    let mut s = String::new();
+    if let Err(e) = std::io::Read::read_to_string(&mut std::io::stdin(), &mut s) {
+      eprintln!("memory error: reading stdin: {e}");
+      return 1;
+    }
+    s
+  } else {
+    match std::fs::read_to_string(path) {
+      Ok(s) => s,
+      Err(e) => {
+        eprintln!("memory error: reading {path}: {e}");
+        return 1;
+      }
+    }
+  };
+  let report = if let Some(status) = daemon::ipc::probe(Duration::from_millis(300)) {
+    match daemon::ipc::import_into_running(&text, default_agent) {
+      Ok(report) => {
+        eprintln!(
+          "Imported through the running vtmate (pid {}); the memories are live there already",
+          status.pid
+        );
+        report
+      }
+      Err(e) => {
+        eprintln!("memory error: import through the running vtmate (pid {}) failed: {e}", status.pid);
+        return 1;
+      }
+    }
+  } else {
+    // Open the store first: a failure here (another process holds it) is one
+    // clear line rather than the same error repeated for every fact.
+    if let Err(e) = crate::memory::with_memory(|_| Ok(())) {
+      eprintln!("memory error: {e:#}");
+      return 1;
+    }
+    crate::memory::io::import(&text, default_agent)
+  };
+  eprintln!(
+    "Imported {} new, refreshed {} existing, skipped {}",
+    report.stored,
+    report.refreshed,
+    report.skipped.len()
+  );
+  for (line, from, to) in &report.mapped {
+    eprintln!("  line {line}: predicate '{from}' is not configured, stored as '{to}'");
+  }
+  for (line, reason) in &report.skipped {
+    eprintln!("  line {line}: skipped: {reason}");
+  }
+  if report.skipped.is_empty() { 0 } else { 2 }
 }

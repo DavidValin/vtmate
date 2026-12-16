@@ -156,6 +156,7 @@ pub fn run(args: &crate::config::Args) -> ! {
             let was_open = crate::settings_ui::is_open(&state);
             let was_debate_open = state.debate_modal_visible.load(Ordering::Relaxed);
             let was_save_open = state.save_modal_visible.load(Ordering::Relaxed);
+            let was_todo_open = state.todo_popup_visible.load(Ordering::Relaxed);
             let was_compose_open = crate::compose::is_open(&state);
             v.apply(&state);
             // The popup is drawn from this mirror, and a state update is what
@@ -193,6 +194,12 @@ pub fn run(args: &crate::config::Args) -> ! {
             } else if was_save_open {
               forward("save_modal_hide|".to_string());
             }
+            let is_todo_open = state.todo_popup_visible.load(Ordering::Relaxed);
+            if is_todo_open && !was_todo_open {
+              forward("todo_show|".to_string());
+            } else if !is_todo_open && was_todo_open {
+              forward("todo_hide|".to_string());
+            }
           }
           Ok(Some(ServerMsg::History { history })) => {
             *state.conversation_history.lock().unwrap() = history;
@@ -204,7 +211,9 @@ pub fn run(args: &crate::config::Args) -> ! {
           Ok(Some(ServerMsg::Error { message })) => {
             forward(format!("line|\x1b[31m✗ daemon: {}\x1b[0m", message));
           }
-          Ok(Some(ServerMsg::Snapshot { .. })) | Ok(Some(ServerMsg::Status(_))) => {}
+          Ok(Some(ServerMsg::Snapshot { .. }))
+          | Ok(Some(ServerMsg::Status(_)))
+          | Ok(Some(ServerMsg::ImportReport(_))) => {}
           Ok(None) | Err(_) => {
             *exit_reason.lock().unwrap() = Some("connection to the daemon lost".to_string());
             break;
