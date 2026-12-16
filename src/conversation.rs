@@ -1796,24 +1796,44 @@ fn augment_system_prompt(
       }
     }
     system_prompt.push_str("\n");
+    // Every guideline below names only tools this agent actually has: a model
+    // told about a tool it cannot see (an agent without `search` told to
+    // search, say) announces a call it cannot make and the turn ends there.
+    let has = |name: &str| available_tools.iter().any(|t| t == name);
+    let works_with_files = has("read_file") || has("bash_command") || has("apply_patch") || has("glob") || has("grep");
     system_prompt.push_str("      Guidelines:\n");
-    system_prompt.push_str("        - Use read_file to examine files instead of bash_command.\n");
-    system_prompt.push_str("        - Use bash_comand for file operations like ls, rg, find... or to build a smart command for a complex task in one go\n");
-    system_prompt.push_str(
-      "        - Use bash_command for new files, complete rewrites or append to end of file\n",
-    );
-    system_prompt.push_str("        - Use apply_patch for precise file changes, unified diff patch should match exactly\n");
-    system_prompt.push_str("        - When changing multiple separate locations in one file, use one apply_patch call with multiple entries instead of multiple apply_patch calls\n");
-    system_prompt.push_str("        - Each apply_patch call uses the current file state, not old file states before applying changes to it. Do not emit overlapping or nested edits. Merge nearby changes into one apply_patch.\n");
-    system_prompt.push_str("        - Keep apply_patch as small as possible while still being unique in the file. Do not pad with large unchanged regions.\n");
-    system_prompt.push_str("        - Use write only for new files or complete rewrites.\n");
+    if has("read_file") && has("bash_command") {
+      system_prompt.push_str("        - Use read_file to examine files instead of bash_command.\n");
+    }
+    if has("bash_command") {
+      system_prompt.push_str("        - Use bash_command for file operations like ls, rg, find... or to build a smart command for a complex task in one go\n");
+      system_prompt.push_str(
+        "        - Use bash_command for new files, complete rewrites or append to end of file\n",
+      );
+    }
+    if has("apply_patch") {
+      system_prompt.push_str("        - Use apply_patch for precise file changes, unified diff patch should match exactly\n");
+      system_prompt.push_str("        - When changing multiple separate locations in one file, use one apply_patch call with multiple entries instead of multiple apply_patch calls\n");
+      system_prompt.push_str("        - Each apply_patch call uses the current file state, not old file states before applying changes to it. Do not emit overlapping or nested edits. Merge nearby changes into one apply_patch.\n");
+      system_prompt.push_str("        - Keep apply_patch as small as possible while still being unique in the file. Do not pad with large unchanged regions.\n");
+    }
     system_prompt.push_str("        - Be concise in your responses\n");
-    system_prompt.push_str("        - Show file paths clearly when working with files\n\n");
-    system_prompt.push_str("        - If you need new information, use search to find results and then web_fetch to inspect the page content\n\n");
+    if works_with_files {
+      system_prompt.push_str("        - Show file paths clearly when working with files\n");
+    }
+    system_prompt.push_str("\n");
+    if has("search") && has("web_fetch") {
+      system_prompt.push_str("        - If you need new information, use search to find results and then web_fetch to inspect the page content\n\n");
+    } else if has("search") {
+      system_prompt.push_str("        - If you need new information, use search to find results\n\n");
+    } else if has("web_fetch") {
+      system_prompt.push_str("        - If you need the content of a known url, use web_fetch\n\n");
+    }
+    system_prompt.push_str("        - Only call the tools listed above. If something would need a tool you do not have, say so plainly instead of announcing or pretending to use one.\n");
     if available_tools.iter().any(|t| crate::tools::todo::TOOL_NAMES.contains(&t.as_str())) {
       system_prompt.push_str("        - TODOs persist across restarts. Call todo_list at the start of work that might already be tracked, to find and resume an in-progress TODO instead of redefining it.\n");
     }
-    system_prompt.push_str("        - Before calling a tool, say a brief phrase (3-6 words) in the same language as the rest of your reply, announcing what you're about to do, e.g. \"Let me check that file\" or \"Searching for it\". Say it as normal reply text, not inside the tool call itself.\n");
+    system_prompt.push_str("        - Before calling a tool, say a brief phrase (3-6 words) in the same language as the rest of your reply, announcing what you're about to do (for example: Let me check that file), as normal reply text without quotes, not inside the tool call itself.\n");
     system_prompt.push_str("        - If a tool call fails or its result doesn't actually help, briefly say so (in the same language) before trying a different approach, instead of silently retrying.\n");
     system_prompt.push_str(&format!("        Current date: {}\n", current_date));
     system_prompt.push_str(&format!("        Current working directory: {}\n", cwd));

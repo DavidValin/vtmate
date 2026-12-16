@@ -742,7 +742,68 @@ impl Default for MemorySettings {
 /// Parse the `[memory]` and `[predicates]` sections (defaults when absent).
 pub fn load_memory_settings(settings_path: &std::path::Path) -> Result<MemorySettings, Error> {
   let text = read_to_string(settings_path)?;
+  // A file from before the per-agent memory switches still carries them
+  // under [memory]: drop those lines for good, so neither this load nor any
+  // later one has anything to warn about.
+  if let Some(migrated) = strip_stale_memory_keys(&text) {
+    if let Err(e) = write_atomically(settings_path, &migrated) {
+      crate::log::log(
+        "debug",
+        &format!("could not rewrite {} without the stale [memory] keys: {}", settings_path.display(), e),
+      );
+    }
+    return parse_memory_settings(&migrated);
+  }
   parse_memory_settings(&text)
+}
+
+/// The `[memory]` keys that moved to the agents (`memory_save`,
+/// `memory_remember`, `memory_recall_max` per [agent]) and mean nothing in
+/// the settings file any more.
+const STALE_MEMORY_KEYS: [&str; 2] = ["enabled", "recall_max"];
+
+/// `text` without any `STALE_MEMORY_KEYS` line of its `[memory]` section, or
+/// `None` when there was nothing to remove. Everything else is kept
+/// byte for byte; a `[system_prompt]` body is copied through untouched, the
+/// same way `replace_memory_sections` reads it.
+fn strip_stale_memory_keys(text: &str) -> Option<String> {
+  let mut out = String::with_capacity(text.len());
+  let mut removed = false;
+  let mut in_memory = false;
+  let mut in_prompt_keys = false;
+  let mut prompt_fence: Option<usize> = None;
+  for line in text.split_inclusive('\n') {
+    let t = line.trim();
+    if let Some(len) = prompt_fence {
+      if is_fence(t) && t.len() >= len {
+        prompt_fence = None;
+      }
+      out.push_str(line);
+      continue;
+    }
+    if in_prompt_keys && is_fence(t) {
+      prompt_fence = Some(t.len());
+      in_prompt_keys = false;
+      out.push_str(line);
+      continue;
+    }
+    if t.starts_with('[') && t.ends_with(']') {
+      let header = t.to_ascii_lowercase();
+      in_memory = header == "[memory]";
+      in_prompt_keys = header == "[system_prompt]";
+      out.push_str(line);
+      continue;
+    }
+    if in_memory {
+      let key = t.split_once('=').map(|(k, _)| k.trim().to_ascii_lowercase());
+      if key.is_some_and(|k| STALE_MEMORY_KEYS.contains(&k.as_str())) {
+        removed = true;
+        continue;
+      }
+    }
+    out.push_str(line);
+  }
+  removed.then_some(out)
 }
 
 pub fn parse_memory_settings(text: &str) -> Result<MemorySettings, Error> {
@@ -754,17 +815,11 @@ pub fn parse_memory_settings(text: &str) -> Result<MemorySettings, Error> {
         continue;
       };
       match key.trim() {
-        // Both moved to the agents (`memory`, `memory_recall_max` per
-        // [agent]); a settings file from before still loads, the line
-        // simply has no effect.
-        key @ ("enabled" | "recall_max") => {
-          crate::log::log(
-            "warning",
-            &format!(
-              "[memory] {key} is ignored: whether an agent saves and recalls memories, and how many it recalls, are now set per [agent] (memory_save, memory_remember, memory_recall_max) - see Control+S"
-            ),
-          );
-        }
+        // Both moved to the agents (`memory_save`, `memory_remember`,
+        // `memory_recall_max` per [agent]). `load_memory_settings` removes
+        // them from the file; text that still has them (an old file read
+        // some other way) simply loads with no effect and no noise.
+        key if STALE_MEMORY_KEYS.contains(&key) => {}
         "precheck" => {
           m.precheck = parse_bool(value).ok_or_else(|| {
             Error::msg(format!(
@@ -2878,6 +2933,20 @@ mod memory_settings_tests {
     assert_eq!(m.scope, MemoryScope::Global);
     assert!(m.precheck);
     assert_eq!(m.predicates.len(), crate::memory::DEFAULT_PREDICATES.len());
+  }
+
+  #[test]
+  #[test]
+  fn stale_memory_keys_are_stripped_from_the_file_text() {
+    let text = "[general]\nselected_agent = x\n\n[memory]\n# comment\nenabled = false\nRecall_Max = 5\nscope = agent\n\n[predicates]\nsaid = was said by\n\n[system_prompt]\nname = p\n---\n[memory]\nenabled = keep me, this is prompt text\n---\n";
+    let out = strip_stale_memory_keys(text).expect("two stale lines to remove");
+    assert_eq!(
+      out,
+      "[general]\nselected_agent = x\n\n[memory]\n# comment\nscope = agent\n\n[predicates]\nsaid = was said by\n\n[system_prompt]\nname = p\n---\n[memory]\nenabled = keep me, this is prompt text\n---\n"
+    );
+    // nothing stale: nothing to write back
+    assert!(strip_stale_memory_keys(&out).is_none());
+    assert!(strip_stale_memory_keys("[memory]\nscope = global\n").is_none());
   }
 
   #[test]
