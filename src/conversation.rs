@@ -1416,9 +1416,12 @@ fn react_loop_inner(
     // Reasoning is displayed with a visual distinction but NOT spoken via TTS.
     let reasoning_accum = Arc::new(Mutex::new(String::new()));
 
-    // Text content is always prose: tool calls arrive through `on_tool_call`, never as
-    // content. So every completed phrase is displayed, spoken and persisted right away,
-    // whether or not tools are enabled for this turn.
+    // Text content is normally prose, displayed, spoken and persisted phrase by
+    // phrase as it streams. The exception is a reply that opens like JSON while
+    // tools are enabled: it may be a tool call the model wrote as text (see
+    // `tool_calls_from_text`), so it is held back until the stream ends and
+    // either executed or released as text then.
+    let hold_json = has_tools;
     let mut on_piece = {
       let speaker_arc = speaker_arc.clone();
       let reply_accum = reply_accum.clone();
@@ -1433,13 +1436,27 @@ fn react_loop_inner(
         if piece.is_empty() {
           return;
         }
-        // Always accumulate reply text
-        if let Ok(mut acc) = reply_accum.lock() {
+        // Always accumulate reply text. While the reply may still be a text-form
+        // tool call it is only accumulated; the first piece that proves it is
+        // prose releases everything accumulated so far (leading whitespace).
+        let (held, release_all) = {
+          let mut acc = reply_accum.lock().unwrap();
+          let was_holding = hold_json && may_be_text_tool_call(&acc);
           acc.push_str(piece);
+          let now_holding = hold_json && may_be_text_tool_call(&acc);
+          (now_holding, was_holding && !now_holding)
+        };
+        if held {
+          return;
         }
         let phrase = {
           let mut speaker = speaker_arc.lock().unwrap();
-          speaker.push_text(piece)
+          if release_all {
+            let all = reply_accum.lock().unwrap().clone();
+            speaker.push_text(&all)
+          } else {
+            speaker.push_text(piece)
+          }
         };
         if let Some(ref phrase) = phrase {
           speak_phrase(
@@ -1510,6 +1527,44 @@ fn react_loop_inner(
       restore_agent_settings(state, originals);
       perform_save(&conversation_history, settings);
       return Some(format!("Error getting response: {}", e));
+    }
+
+    // A reply held back as a possible text-form tool call: either it is one,
+    // and joins the tool calls instead of ever reaching the screen or the
+    // speaker, or it was prose after all and is released now.
+    if hold_json {
+      let held: Option<String> = {
+        let acc = reply_accum.lock().unwrap();
+        // nothing of it reached the speaker: every piece was held back above
+        (may_be_text_tool_call(&acc) && !acc.trim().is_empty()).then(|| acc.clone())
+      };
+      if let Some(held) = held {
+        match tool_calls_from_text(&held, available_tools) {
+          Some(calls) => {
+            crate::log::log(
+              "debug",
+              &format!("react_loop: {} tool call(s) taken from the reply text", calls.len()),
+            );
+            tool_calls.extend(calls);
+            reply_accum.lock().unwrap().clear();
+          }
+          None => {
+            let mut speaker = speaker_arc.lock().unwrap();
+            if let Some(phrase) = speaker.push_text(&held) {
+              speak_phrase(
+                tx_ui,
+                tts_tx,
+                tts_done_rx,
+                conversation_history,
+                &phrase,
+                &assistant_name_for_closure,
+                my_interrupt,
+                &settings.voice,
+              );
+            }
+          }
+        }
+      }
     }
 
     // Flush remaining phrase (text already in reply_accum from raw pieces)
@@ -2156,6 +2211,68 @@ pub(crate) fn tool_call_summary(args: &serde_json::Value) -> String {
   }
 }
 
+/// Tool calls a model wrote into its reply text instead of the tool-call
+/// channel: a small local model (llama3.2 through Ollama's /v1 endpoint, say)
+/// often answers with its template's bare `{"name": ..., "parameters": ...}`
+/// JSON as content, which the server passes through unparsed. One object or
+/// an array of them, each naming one of `available_tools`, with `arguments`
+/// or `parameters` as an object (or a JSON string holding one); anything
+/// else is prose and comes back `None`. Each call is returned in the
+/// OpenAI shape `normalize_tool_call` reads.
+pub(crate) fn tool_calls_from_text(
+  reply: &str,
+  available_tools: &[String],
+) -> Option<Vec<serde_json::Value>> {
+  let text = reply.trim();
+  if !(text.starts_with('{') || text.starts_with('[')) {
+    return None;
+  }
+  let value: serde_json::Value = serde_json::from_str(text).ok()?;
+  let items: Vec<serde_json::Value> = match value {
+    serde_json::Value::Array(items) => items,
+    other => vec![other],
+  };
+  if items.is_empty() {
+    return None;
+  }
+  let mut calls = Vec::with_capacity(items.len());
+  for item in items {
+    // either flat (`name` at the top) or already wrapped in `function`
+    let func = item.get("function").unwrap_or(&item);
+    let name = func.get("name").and_then(|n| n.as_str())?;
+    if !available_tools.iter().any(|t| t == name) {
+      return None;
+    }
+    let args = func
+      .get("arguments")
+      .or_else(|| func.get("parameters"))
+      .cloned()
+      .unwrap_or_else(|| serde_json::json!({}));
+    let args = match args {
+      serde_json::Value::String(s) => serde_json::from_str::<serde_json::Value>(&s).ok()?,
+      other => other,
+    };
+    if !args.is_object() {
+      return None;
+    }
+    calls.push(serde_json::json!({
+      "type": "function",
+      "function": { "name": name, "arguments": args }
+    }));
+  }
+  Some(calls)
+}
+
+/// Whether `reply`, as far as it has streamed, may still turn out to be a
+/// text-form tool call (see `tool_calls_from_text`): it starts with a JSON
+/// bracket. Such a reply is held back from the screen and the speaker until
+/// the stream ends and the question is settled, so that a tool call is
+/// never read aloud as JSON.
+fn may_be_text_tool_call(reply_so_far: &str) -> bool {
+  let t = reply_so_far.trim_start();
+  t.is_empty() || t.starts_with('{') || t.starts_with('[')
+}
+
 pub(crate) fn normalize_tool_call(tc: &serde_json::Value, iteration: i32, index: usize) -> ToolCallSpec {
   let func = tc
     .get("function")
@@ -2754,5 +2871,56 @@ mod tool_call_summary_tests {
     assert!(out.chars().count() < 80, "{out}");
     assert_eq!(tool_call_summary(&serde_json::json!({})), "");
     assert_eq!(tool_call_summary(&serde_json::Value::Null), "");
+  }
+}
+
+#[cfg(test)]
+mod text_tool_call_tests {
+  use super::*;
+
+  fn tools() -> Vec<String> {
+    crate::tools::todo::TOOL_NAMES.iter().map(|s| s.to_string()).collect()
+  }
+
+  #[test]
+  fn a_bare_json_tool_call_in_the_reply_becomes_a_tool_call() {
+    // llama3.2's own template shape, as Ollama's /v1 endpoint streams it back
+    // unparsed: `parameters`, not `arguments`, and a value that is itself a
+    // JSON string.
+    let reply = r#"{"name":"todo_define","parameters":{"title":"Build a small plan to build a house","description":"Create a plan","tasks":"[\"Gather materials\", \"Research designs\"]"}}"#;
+    let calls = tool_calls_from_text(reply, &tools()).expect("one tool call");
+    assert_eq!(calls.len(), 1);
+    let spec = normalize_tool_call(&calls[0], 1, 0);
+    assert_eq!(spec.name, "todo_define");
+    assert_eq!(spec.arguments["title"], "Build a small plan to build a house");
+    assert!(spec.arguments["tasks"].is_string());
+  }
+
+  #[test]
+  fn arrays_and_openai_shaped_objects_are_accepted_too() {
+    let reply = r#"[{"function":{"name":"todo_list","arguments":"{}"}}, {"name":"todo_get","arguments":{"title":"x"}}]"#;
+    let calls = tool_calls_from_text(reply, &tools()).expect("two tool calls");
+    assert_eq!(calls.len(), 2);
+    assert_eq!(normalize_tool_call(&calls[0], 1, 0).name, "todo_list");
+    assert_eq!(normalize_tool_call(&calls[1], 1, 1).arguments["title"], "x");
+  }
+
+  #[test]
+  fn prose_unknown_tools_and_broken_json_stay_text() {
+    assert!(tool_calls_from_text("Sure, here is the plan.", &tools()).is_none());
+    assert!(tool_calls_from_text(r#"{"name":"search","parameters":{}}"#, &tools()).is_none());
+    assert!(tool_calls_from_text(r#"{"name":"todo_list","parameters":"#, &tools()).is_none());
+    assert!(tool_calls_from_text(r#"{"title":"no name here"}"#, &tools()).is_none());
+    assert!(tool_calls_from_text("[]", &tools()).is_none());
+  }
+
+  #[test]
+  fn only_a_json_looking_start_is_held_back() {
+    assert!(may_be_text_tool_call(""));
+    assert!(may_be_text_tool_call("  \n"));
+    assert!(may_be_text_tool_call("  {\"name\""));
+    assert!(may_be_text_tool_call("[{"));
+    assert!(!may_be_text_tool_call("Okay, {let me"));
+    assert!(!may_be_text_tool_call("Sure"));
   }
 }
