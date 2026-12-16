@@ -861,11 +861,17 @@ fn tools_token_at(text: &str, caret: usize) -> (usize, usize) {
   (start, end)
 }
 
-/// The entries of a `tools` text: trimmed, empty ones dropped, and the
-/// "to-do" entry expanded to the `todo_*` tools it stands for (the text keeps
-/// the alias; `draft.tools` carries the names the model is given).
+/// The entries of a `tools` text as typed: trimmed, empty ones dropped. The
+/// "to-do" entry stays as is here - the suggestion list, the typo check and
+/// the file all work in these names; only `draft.tools` gets it expanded to
+/// the `todo_*` tools the model is given (see `set_field_text`).
 fn parse_tools_text(text: &str) -> Vec<String> {
-  crate::tools::expand_tool_aliases(text.split(','))
+  text
+    .split(',')
+    .map(str::trim)
+    .filter(|t| !t.is_empty())
+    .map(str::to_string)
+    .collect()
 }
 
 /// Tools worth offering for the entry at the caret: those not already listed
@@ -1209,7 +1215,7 @@ fn field_text(agent: &AgentSettings, field: Field) -> String {
 
 fn set_field_text(ui: &mut SettingsUi, field: Field, value: String) {
   if field == Field::Tools {
-    ui.form.draft.tools = parse_tools_text(&value);
+    ui.form.draft.tools = crate::tools::expand_tool_aliases(parse_tools_text(&value));
     ui.form.tools_text = value;
     return;
   }
@@ -3664,7 +3670,8 @@ mod tools_field_tests {
 
   #[test]
   fn the_to_do_entry_expands_to_the_todo_tools_and_folds_back() {
-    let expanded = parse_tools_text("web_fetch, to-do");
+    assert_eq!(parse_tools_text("web_fetch, to-do"), vec!["web_fetch", "to-do"]);
+    let expanded = crate::tools::expand_tool_aliases(parse_tools_text("web_fetch, to-do"));
     assert_eq!(expanded[0], "web_fetch");
     assert_eq!(&expanded[1..], &crate::tools::todo::TOOL_NAMES[..]);
     assert_eq!(
